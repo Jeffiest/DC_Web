@@ -9382,7 +9382,30 @@ bool                   g_talk_override_on = false;
 bool                   g_talk_shown = false; // game.npc.talk was published for this talk
 } // namespace
 
+// A talk that ended without EdCloseTalkMes (cut by a map jump or a return to the title) leaves the override on.
+// Same map: the villagers' own messages go back now. A new map's message file replaces the buffer, so there the
+// saved pointer is stale and is only forgotten (EdTalkOverrideAbandon).
+void EdTalkOverrideRestore() {
+    if (!g_talk_override_on) return;
+    if (g_talk_override_saved != nullptr) EditMes1.SetBuff(g_talk_override_saved);
+    g_talk_override_saved = nullptr;
+    g_talk_override_on = false;
+}
+
+void EdTalkOverrideAbandon() {
+    g_talk_override_saved = nullptr;
+    g_talk_override_on = false;
+}
+
+bool EdTalkOverrideActive() { return g_talk_override_on; }
+
+void EdTalkOverrideBeginForTests(short *saved) {
+    g_talk_override_saved = saved;
+    g_talk_override_on = true;
+}
+
 int EdTalkModeInit(CNPCharacter *villager, int character_info_id) {
+    EdTalkOverrideRestore(); // MoonFactory: a talk that was cut off does not leave its override for this one
     if (villager->villager_id < 0) {
         return 0;
     }

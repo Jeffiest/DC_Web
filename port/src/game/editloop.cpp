@@ -533,12 +533,13 @@ namespace {
 /**
  * Starts a map event and copies an optional source camera into the event camera.
  */
-int RunEvent(int event_no, CCamera *camera) {
+int RunEvent(int event_no, CCamera *camera, bool map_start = false) {
     sceVu0FVECTOR position;
     sceVu0FVECTOR reference;
 
     // MoonFactory: party.town_ally_rules_set event_blocks -- an event a walking ally may not start (here, now).
-    if (moonmod::ChronicleTownEventBlocked(event_no, EdInteriorFlag != 0 ? EdInteriorName : "")) {
+    // (not for the map's own start event: a block without a program means "walk-triggered events", and the map comes up)
+    if (!map_start && moonmod::ChronicleTownEventBlocked(event_no, EdInteriorFlag != 0 ? EdInteriorName : "")) {
         return 0;
     }
 
@@ -978,9 +979,9 @@ void EditInitFinish(bool resumed) {
     int event_no = StartEventNo;
 
     if (event_no < 0) {
-        RunEvent(128, nullptr);
+        RunEvent(128, nullptr, true);
     } else {
-        RunEvent(event_no, nullptr);
+        RunEvent(event_no, nullptr, true);
     }
 
     StartEventNo = -1;
@@ -1301,6 +1302,7 @@ int EditInit(void * /*param*/) {
     }
 
     EdMesBuffer.Alloc((mes_size >> 4) + 1);
+    EdTalkOverrideAbandon(); // MoonFactory: the map's own message file is in; an override left by a cut-off talk is stale
     EditMes1.SetBuff(talk_mes);
     DialogNpcSetMessageFile(talk_loaded ? mes_path.data() : "");
     EdMesBuffer.Align64();
@@ -4223,7 +4225,10 @@ void MoveChara() {
                 ED_EVENT_POINT *point = param->point;
 
                 if (point->minimum_progress > 0) {
-                    RunEvent(EdInitGotoInterior(&EdEventInfo, param), NowCamera);
+                    // MoonFactory: an event_blocks entry without a program refuses before the door's side effects run
+                    if (!moonmod::ChronicleTownEventBlocked(-1, EdInteriorFlag != 0 ? EdInteriorName : "")) {
+                        RunEvent(EdInitGotoInterior(&EdEventInfo, param), NowCamera);
+                    }
                 } else {
                     GotoInterior(point->destination, param->parts_no, point->side, param, -1);
                 }

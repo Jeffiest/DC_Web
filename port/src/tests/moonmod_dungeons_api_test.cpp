@@ -16,6 +16,7 @@
 #include "moonmod/game_hooks.hpp"
 #include "monstorunit.hpp"
 #include "savedata.hpp"
+#include "shot_freefuncs.hpp"
 #include "userstatus.hpp"
 
 namespace dc::game {}
@@ -853,6 +854,56 @@ TEST(MoonModDungeonsApi, ChestsSetIsReleasedWhenTheModUnloads) {
     EXPECT_EQ(map->boxes[0].item_no, ITEM_ATTACH_START + 1);
 }
 
+// A request queued for one floor does not land on another dungeon's floor, nor survive a session reset.
+TEST(MoonModDungeonsApi, QueuedFloorEditsAreDroppedForAnotherFloorAndOnSessionReset) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const auto make_map = [] {
+        auto map = std::make_unique<CDungeonMap>();
+        for (auto &event : map->events) event.kind = DNG_EVENT_NONE;
+        for (auto &box : map->boxes) box.used = 0;
+        map->box_num = 0;
+        float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        EXPECT_GE(map->SetTreasureBox(pos, ITEM_ATTACH_START + 1, TREASURE_BOX_SMALL, 0), 0);
+        return map;
+    };
+    CUserStatus status{};
+    CUserStatus *previous_status = UserStatus;
+    const int previous_mode = mode;
+    const s32 previous_dungeon = selectMapNo;
+    UserStatus = &status;
+    mode = GAME_MODE_DUNGEON;
+    selectMapNo = 2;
+    status.cur_floor = 3;
+    const moonmod::Json chest = {{"chests", moonmod::Json::array({{{"index", 0}, {"item", ITEM_ATTACH_START + 2}}})}};
+    ASSERT_EQ(CallOp(config, "test.tag", "dungeons.chests_set", chest).status, moonmod::ApiCallStatus::Ok);
+    // another dungeon's floor is built: nothing applies, and the request is gone
+    selectMapNo = 4;
+    status.cur_floor = 1;
+    auto other = make_map();
+    moonmod::ChronicleFloorEventsBuilt(other.get());
+    EXPECT_EQ(other->boxes[0].item_no, ITEM_ATTACH_START + 1);
+    selectMapNo = 2;
+    status.cur_floor = 3;
+    auto same = make_map();
+    moonmod::ChronicleFloorEventsBuilt(same.get());
+    EXPECT_EQ(same->boxes[0].item_no, ITEM_ATTACH_START + 1);
+    // the same floor keeps it; a session reset drops it
+    ASSERT_EQ(CallOp(config, "test.tag", "dungeons.chests_set", chest).status, moonmod::ApiCallStatus::Ok);
+    auto kept = make_map();
+    moonmod::ChronicleFloorEventsBuilt(kept.get());
+    EXPECT_EQ(kept->boxes[0].item_no, ITEM_ATTACH_START + 2);
+    ASSERT_EQ(CallOp(config, "test.tag", "dungeons.chests_set", chest).status, moonmod::ApiCallStatus::Ok);
+    moonmod::ChronicleSessionReset();
+    auto after = make_map();
+    moonmod::ChronicleFloorEventsBuilt(after.get());
+    EXPECT_EQ(after->boxes[0].item_no, ITEM_ATTACH_START + 1);
+    UserStatus = previous_status;
+    mode = previous_mode;
+    selectMapNo = previous_dungeon;
+}
+
 TEST(MoonModDungeonsApi, CirclesSetChangesTheEffectOfPlacedCircles) {
     ResetDungeons reset_dungeons;
     moonmod::RuntimeConfig config;
@@ -937,6 +988,55 @@ TEST(MoonModDungeonsApi, FountainBoneDoorAndCircleFundsRulesAreOwnedAndReleased)
     EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsDown(), 0.2f);
 }
 
+// fountain_heal_set: enabled = false leaves the thirst refill; thirst = false stops the whole tick (PNACH RS-76).
+TEST(MoonModDungeonsApi, FountainOffWithThirstFalseStopsHpAndWater) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    EXPECT_EQ(CallOp(config, "test.fountain", "dungeons.fountain_heal_set", {{"enabled", false}, {"thirst", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(CallOp(config, "test.fountain", "dungeons.fountain_heal_set", {{"enabled", false}, {"x", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+
+    auto map = std::make_unique<CDungeonMap>();
+    for (auto &cell : map->cells) cell.parts_no = -1;
+    map->cells[1 + 1 * DNG_GRID].parts_no = 0;
+    map->parts[0].heal_on = 1;
+    map->parts[0].heal_pos[0] = map->parts[0].heal_pos[2] = 0.0f;
+    map->parts[0].heal_pos[1] = 100.0f;
+    map->parts[0].heal_width = map->parts[0].heal_depth = 100.0f;
+    CDungeonMap *previous_map = NowDngMap;
+    NowDngMap = map.get();
+    CUserStatus status{};
+    CUserStatus *previous_status = UserStatus;
+    UserStatus = &status;
+    status.cur_chara = 0;
+    status.max_hp[0] = 100;
+    status.hp[0] = 50;
+    status.water_max[0] = 100.0f;
+    status.water_now[0] = 10.0f;
+    CharaMain.pos[0] = 160.0f;
+    CharaMain.pos[1] = 0.0f;
+    CharaMain.pos[2] = 160.0f;
+
+    ASSERT_EQ(CallOp(config, "test.fountain", "dungeons.fountain_heal_set", {{"enabled", false}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FALSE(moonmod::ChronicleFountainThirstOff());
+    HealingWater();
+    EXPECT_EQ(status.hp[0], 50);                // no HP
+    EXPECT_GT(status.drink_next[0], 10);        // water still refills
+    status.drink_next[0] = 0;
+    status.drink_step[0] = 0;
+    status.water_now[0] = 10.0f;
+    ASSERT_EQ(CallOp(config, "test.fountain", "dungeons.fountain_heal_set", {{"enabled", false}, {"thirst", false}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleFountainThirstOff());
+    for (int i = 0; i < 30; ++i) HealingWater();
+    EXPECT_EQ(status.hp[0], 50);
+    EXPECT_EQ(status.drink_next[0], 0);          // no water either
+    EXPECT_FLOAT_EQ(status.water_now[0], 10.0f);
+    config.api_owner_unloaded("test.fountain");
+    EXPECT_FALSE(moonmod::ChronicleFountainThirstOff());
+    UserStatus = previous_status;
+    NowDngMap = previous_map;
+}
+
 TEST(MoonModDungeonsApi, ReturnToTitleAndLeaveNeedAPlace) {
     ResetDungeons reset_dungeons;
     moonmod::RuntimeConfig config;
@@ -966,7 +1066,24 @@ TEST(MoonModDungeonsApi, MessageBoxTakesColourEscapesAndCountsItsFrames) {
     std::string text;
     ASSERT_TRUE(moonmod::ChronicleMessageBoxText(text));
     EXPECT_EQ(text, "{yellow}Hello{white} {{x}\nline");
-    for (int i = 0; i < 6; ++i) moonmod::ChronicleMessageBoxShown(); // 100 ms = 6 frames
+    for (int i = 0; i < 5; ++i) moonmod::ChronicleMessageBoxShown(); // 100 ms = 6 frames at 60 Hz
+    EXPECT_TRUE(moonmod::ChronicleMessageBoxUp());
+    moonmod::ChronicleMessageBoxShown();
+    EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
+    // The time is real time: two 50 ms draws (a 20 Hz draw rate) end a 100 ms box.
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "slow"}, {"ms", 100}}).status, moonmod::ApiCallStatus::Ok);
+    moonmod::ChronicleMessageBoxShown(50.0f);
+    EXPECT_TRUE(moonmod::ChronicleMessageBoxUp());
+    moonmod::ChronicleMessageBoxShown(50.0f);
+    EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
+    // ui.message_box_close takes down the caller's own box only; a session reset takes any.
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "x"}, {"ms", 5000}}).status, moonmod::ApiCallStatus::Ok);
+    ASSERT_EQ(CallOp(config, "test.other", "ui.message_box_close", moonmod::Json()).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleMessageBoxUp());
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box_close", moonmod::Json()).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "x"}, {"ms", 5000}}).status, moonmod::ApiCallStatus::Ok);
+    moonmod::ChronicleSessionReset();
     EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
     ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "again"}}).status, moonmod::ApiCallStatus::Ok);
     config.api_owner_unloaded("test.box");
@@ -1066,7 +1183,9 @@ TEST(MoonModDungeonsApi, CircleFundsUpSharesTheTrapMoneyConstant) {
     EXPECT_DOUBLE_EQ(constants.value.at("trap_money_multiplier").get<double>(), 2.0);
     ASSERT_EQ(CallOp(config, "test.rules", "game.constants_set", {{"trap_money_multiplier", 3.0}}).status, moonmod::ApiCallStatus::Ok);
     EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 3.0f);
+    // the typed op gives back only what it set: the mod's own game.constants_set value stays
     ASSERT_EQ(CallOp(config, "test.rules", "dungeons.funds_circle_multiplier_set", moonmod::Json::object()).status, moonmod::ApiCallStatus::Ok);
-    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 1.2f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 3.0f);
     config.api_owner_unloaded("test.rules");
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 1.2f);
 }

@@ -26,6 +26,7 @@ int ChronicleModVillagerNativeSlot(int index);
 /* Port-only: the mod asks for the resident's own chat (characters.villager_chat); the next town frame that can, runs it.
    -1 cancels. */
 void ChronicleRequestVillagerChat(int slot);
+int ChronicleVillagerChatPending(); // the requested slot, or -1; does not consume it
 int ChronicleTakeVillagerChat();
 /* The mod villager entry standing in villager slot `slot` (0-9), or -1. */
 int ChronicleModVillagerInSlot(int slot);

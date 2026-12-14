@@ -247,14 +247,31 @@ struct Constants {
     std::optional<double> town_bgm_start_hour;
     std::optional<double> fishing_bite_radius;
     std::optional<double> xiao_fp_height;
+    unsigned              typed = 0; // bit per field (index in kConstantNames): set by a typed op, not by game.constants_set
 };
-std::vector<std::pair<std::string, Constants>> g_constants; // in the order mods first set one
+std::vector<std::pair<std::string, Constants>> g_constants; // one entry per mod that holds a constant
 
+static constexpr std::array<std::pair<std::string_view, std::optional<double> Constants::*>, 7> kConstantFields = {{
+    {"lamb_wolf_threshold", &Constants::lamb_wolf_threshold},
+    {"lamb_human_threshold", &Constants::lamb_human_threshold},
+    {"funds_circle_multiplier", &Constants::funds_circle_multiplier},
+    {"trap_money_multiplier", &Constants::trap_money_multiplier},
+    {"town_bgm_start_hour", &Constants::town_bgm_start_hour},
+    {"fishing_bite_radius", &Constants::fishing_bite_radius},
+    {"xiao_fp_height", &Constants::xiao_fp_height},
+}};
+
+// The winner for a constant is the holding mod that loads last (ModLoadRank, as the native claims in claims.md).
 template <typename T>
 std::optional<double> ConstantOf(std::optional<double> T::*field) {
     std::optional<double> result;
+    int                   best = -1;
     for (const auto &[owner, constants] : g_constants) {
-        if (constants.*field) result = constants.*field; // the last mod to set it wins
+        if (!(constants.*field)) continue;
+        if (const int rank = ChronicleModLoadRank(owner); rank > best) {
+            best = rank;
+            result = constants.*field;
+        }
     }
     return result;
 }
@@ -310,8 +327,11 @@ ApiCallResult SetConstants(std::string_view owner, const Json &args) {
         g_constants.push_back({std::string(owner), Constants{}});
         existing = std::prev(g_constants.end());
     }
-    for (const Field &field : fields) { // merge: the fields given replace this mod's, the others stay
-        if (update.*(field.member)) existing->second.*(field.member) = update.*(field.member);
+    for (std::size_t index = 0; index < fields.size(); ++index) { // merge: the fields given replace this mod's, the others stay
+        const Field &field = fields[index];
+        if (!(update.*(field.member))) continue;
+        existing->second.*(field.member) = update.*(field.member);
+        existing->second.typed &= ~(1u << index); // now the mod's own value: a typed op no longer owns it
     }
     ApiCallResult result = ConstantsJson();
     if (result.value.is_object()) result.value["ignored"] = std::move(ignored);
@@ -724,26 +744,30 @@ float  ChronicleLambStatsThreshold(float retail) {
     return static_cast<float>(ConstantOf(&Constants::lamb_human_threshold).value_or(retail));
 }
 float ChronicleFundsCircleBonus(float retail) {
-    if (const auto trap = ConstantOf(&Constants::trap_money_multiplier)) return static_cast<float>(*trap);
-    const auto multiplier = ConstantOf(&Constants::funds_circle_multiplier);
-    return multiplier ? static_cast<float>(*multiplier - 1.0) : retail;
+    // The later mod in load order wins; within one mod trap_money_multiplier beats funds_circle_multiplier.
+    int   best = -1;
+    float result = retail;
+    for (const auto &[owner, constants] : g_constants) {
+        if (!constants.trap_money_multiplier && !constants.funds_circle_multiplier) continue;
+        const int rank = ChronicleModLoadRank(owner);
+        if (rank <= best) continue;
+        best = rank;
+        result = constants.trap_money_multiplier ? static_cast<float>(*constants.trap_money_multiplier)
+                                                 : static_cast<float>(*constants.funds_circle_multiplier - 1.0);
+    }
+    return result;
 }
+// A typed op's write: a value sets the mod's entry and marks it typed; nullopt clears it only when a typed op set it
+// (a value the mod gave game.constants_set stays).
 void ChronicleConstantWrite(std::string_view owner, std::string_view name, std::optional<double> value) {
-    static constexpr std::array<std::pair<std::string_view, std::optional<double> Constants::*>, 7> fields = {{
-        {"lamb_wolf_threshold", &Constants::lamb_wolf_threshold},
-        {"lamb_human_threshold", &Constants::lamb_human_threshold},
-        {"funds_circle_multiplier", &Constants::funds_circle_multiplier},
-        {"trap_money_multiplier", &Constants::trap_money_multiplier},
-        {"town_bgm_start_hour", &Constants::town_bgm_start_hour},
-        {"fishing_bite_radius", &Constants::fishing_bite_radius},
-        {"xiao_fp_height", &Constants::xiao_fp_height},
-    }};
-    const auto field = std::ranges::find(fields, name, &decltype(fields)::value_type::first);
-    if (field == fields.end()) return;
+    const auto field = std::ranges::find(kConstantFields, name, &decltype(kConstantFields)::value_type::first);
+    if (field == kConstantFields.end()) return;
+    const unsigned bit = 1u << (field - kConstantFields.begin());
     auto existing = std::ranges::find(g_constants, std::string(owner), &std::pair<std::string, Constants>::first);
     if (!value) {
-        if (existing == g_constants.end()) return;
+        if (existing == g_constants.end() || (existing->second.typed & bit) == 0) return;
         existing->second.*(field->second) = std::nullopt;
+        existing->second.typed &= ~bit;
         const Constants &c = existing->second;
         if (!c.lamb_wolf_threshold && !c.lamb_human_threshold && !c.funds_circle_multiplier && !c.trap_money_multiplier && !c.town_bgm_start_hour &&
             !c.fishing_bite_radius && !c.xiao_fp_height) {
@@ -757,6 +781,17 @@ void ChronicleConstantWrite(std::string_view owner, std::string_view name, std::
         existing = std::prev(g_constants.end());
     }
     existing->second.*(field->second) = value;
+    existing->second.typed |= bit;
+}
+// The mod that loads after `owner` and holds `name`, or empty: a typed op of an earlier mod is refused then.
+std::string ChronicleConstantLaterHolder(std::string_view owner, std::string_view name) {
+    const auto field = std::ranges::find(kConstantFields, name, &decltype(kConstantFields)::value_type::first);
+    if (field == kConstantFields.end()) return {};
+    const int mine = ChronicleModLoadRank(owner);
+    for (const auto &[holder, constants] : g_constants) {
+        if (holder != owner && constants.*(field->second) && ChronicleModLoadRank(holder) > mine) return holder;
+    }
+    return {};
 }
 float ChronicleTownBgmSilentEnd(float retail) { return ChronicleTownBgmStartHour(retail); }
 float ChronicleFishBiteDistance(float retail) { return ChronicleFishBiteRadius(retail); }
@@ -779,7 +814,10 @@ int ChronicleWeaponRuntimeAttack(int chara, int slot, int item_no, int computed)
     return g_weapon_runtime->attack;
 }
 
+void ChronicleWeaponRuntimeReset() { g_weapon_runtime.reset(); }
+
 void MoonModNoteNativeItemUse(int item_no, int chara) {
+    if (!SharedRuntime().Running()) return;
     SharedRuntime().QueueEvent("game.item_used", {{"id", "chronicle:item:" + std::to_string(item_no)}, {"item_no", item_no},
                                                   {"character", chara}, {"native", true}, {"frame", SharedRuntime().Frame()}});
 }
@@ -790,6 +828,8 @@ namespace dc::game {
 
 // game.save.written / game.save.loaded (E24): called by the native memory-card code once the file work succeeded.
 void MoonModNoteSave(bool written, int file_no) {
+    if (!written) moonmod::ChronicleSessionReset(); // another save is in: the old session's mod state goes
+    if (!moonmod::SharedRuntime().Running()) return;
     moonmod::Json payload = {{"slot_id", nullptr}, {"slot_generation", nullptr}, {"autosave", false}};
     if (file_no == dc::save::kSaveSlotAutosave) {
         payload = {{"slot_id", "auto"}, {"slot_generation", nullptr}, {"autosave", true}}; // the engine's floor/town autosave

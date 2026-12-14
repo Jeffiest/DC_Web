@@ -71,6 +71,12 @@ int EdSearchNearNPC(CCharacter *character, CNPCharacter *npcs, int count);
  * Starts a conversation with a villager, returning zero where it has nothing to say.
  */
 int EdTalkModeInit(CNPCharacter *villager, int character_info_id);
+// characters.talk_override: end an override a cut-off talk left (Restore: same map, Abandon: the map's message file is
+// being replaced, so the saved pointer is stale).
+void EdTalkOverrideRestore();
+void EdTalkOverrideAbandon();
+bool EdTalkOverrideActive();
+void EdTalkOverrideBeginForTests(short *saved);
 
 /**
  * Resets the villager slots and loads each selected villager's character, or queues its read.

@@ -2325,10 +2325,12 @@ TEST(MoonModApi, ChronicleEngineOpsValidateSetAndReleaseOnUnload) {
     EXPECT_TRUE(moonmod::ChronicleSeMuted(22));
     EXPECT_FALSE(moonmod::ChronicleSeMuted(9));
     EXPECT_TRUE(moonmod::ChronicleBattleBgmOff());
+    EXPECT_TRUE(moonmod::ChronicleBattleBgmCrossfadeSkip()); // the same switch as dungeons.battle_bgm_rule_set
     ASSERT_EQ(call("audio.se_mute_set", "a", Json::array({Json{{"group", "attack_voices"}}})).status, ApiCallStatus::Ok);
     EXPECT_FALSE(moonmod::ChronicleSeMuted(7));
     EXPECT_TRUE(moonmod::ChronicleSeMuted(156));
     EXPECT_FALSE(moonmod::ChronicleBattleBgmOff());
+    EXPECT_FALSE(moonmod::ChronicleBattleBgmCrossfadeSkip());
     config.api_owner_unloaded("a");
     EXPECT_FALSE(moonmod::ChronicleSeMuted(156));
 
@@ -2407,10 +2409,10 @@ TEST(MoonModApi, ChronicleShopListsTwoShopsTwoModsUnload) {
     moonmod::SetChronicleModLoadOrderForTests({"first", "second"});
     const s16 retail1 = GetItemShopList(1)[0];
     const s16 retail2 = GetItemShopList(2)[0];
-    ASSERT_EQ(call("shops.set_items", "first", Json::array({Json{{"shop_no", 1}, {"items", Json::array({81})}},
-                                                           Json{{"shop_no", 2}, {"items", Json::array({84})}}})).status, ApiCallStatus::Ok);
-    ASSERT_EQ(call("shops.set_items", "second", Json::array({Json{{"shop_no", 1}, {"items", Json::array({82})}},
-                                                            Json{{"shop_no", 2}, {"items", Json::array({85})}}})).status, ApiCallStatus::Ok);
+    ASSERT_EQ(call("shops.set_items", "first", Json::array({Json{{"shop_no", 1}, {"items", Json::array({81})}}})).status, ApiCallStatus::Ok);
+    ASSERT_EQ(call("shops.set_items", "first", Json::array({Json{{"shop_no", 2}, {"items", Json::array({84})}}})).status, ApiCallStatus::Ok);
+    ASSERT_EQ(call("shops.set_items", "second", Json::array({Json{{"shop_no", 1}, {"items", Json::array({82})}}})).status, ApiCallStatus::Ok);
+    ASSERT_EQ(call("shops.set_items", "second", Json::array({Json{{"shop_no", 2}, {"items", Json::array({85})}}})).status, ApiCallStatus::Ok);
     EXPECT_EQ(GetItemShopList(1)[0], 82);
     EXPECT_EQ(GetItemShopList(2)[0], 85);
     config.api_owner_unloaded("second");

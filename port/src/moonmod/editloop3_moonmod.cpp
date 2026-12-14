@@ -100,6 +100,8 @@ void ChronicleRequestVillagerChat(int slot) {
     g_villager_chat_slot = slot >= 0 && slot < 10 ? slot : -1;
 }
 
+int ChronicleVillagerChatPending() { return g_villager_chat_slot; }
+
 int ChronicleTakeVillagerChat() {
     const int slot = g_villager_chat_slot;
     g_villager_chat_slot = -1;

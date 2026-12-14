@@ -2057,9 +2057,11 @@ void EdMoveChara() {
         }
 
         // MoonFactory: characters.villager_chat -- a mod asked for a resident's own chat; run it now the town can.
-        if (const int chat = ChronicleTakeVillagerChat(); chat >= 0 && acted == 0 && key_lock == 0 &&
-                                                           (viewMode == 0 || interior != 0) &&
-                                                           EdTalkModeInit(&EdVillager[chat], -1) != 0) {
+        // The request is peeked and only taken once the talk really starts, so a locked frame keeps it.
+        if (const int chat = ChronicleVillagerChatPending(); chat >= 0 && acted == 0 && key_lock == 0 &&
+                                                              (viewMode == 0 || interior != 0) &&
+                                                              EdTalkModeInit(&EdVillager[chat], -1) != 0) {
+            ChronicleTakeVillagerChat();
             event_no = 0x100;
             acted = true;
         }

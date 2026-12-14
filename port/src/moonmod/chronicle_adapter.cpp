@@ -97,7 +97,6 @@
 #include "gamepad.hpp"
 #include "hitvalue.hpp"
 #include "dngmessageman.hpp"
-#include <set>
 #include "motionmodel.hpp"
 #include "weaponeffect.hpp"
 #include "platform/input.hpp"
@@ -1577,8 +1576,19 @@ struct ClockAreas {
     float light_time = 0.0f;
 };
 std::map<std::string, ClockAreas, std::less<>> g_clock_areas; // owner -> areas
-std::string g_bgm_silent_owner;
-std::string g_fish_bite_owner;
+int g_clock_stopped_map = -1; // the map whose TIME_STOP a clock area cleared: it is put back when no area covers it
+// The standing town map follows the areas: a covered map's clock runs, one that was released stops again.
+void RefreshClockAreaTimeStop() {
+    if (!(mode == GAME_MODE_EDIT && MapNo >= 0 && MapNo < DUNGEON_MAP_BASE) || EditMapInfo == nullptr) { g_clock_stopped_map = -1; return; }
+    const bool covered = std::ranges::any_of(g_clock_areas, [](const auto &e) { return e.second.areas.contains(MapNo); });
+    if (covered && EditMapInfo->time_stop != 0) {
+        EditMapInfo->time_stop = 0;
+        g_clock_stopped_map = MapNo;
+    } else if (!covered && g_clock_stopped_map == MapNo) {
+        EditMapInfo->time_stop = true;
+        g_clock_stopped_map = -1;
+    }
+}
 
 struct FishWeights {
     std::string owner;
@@ -1857,7 +1867,8 @@ ApiCallResult TownAllyRulesSet(std::string_view mod_id, const Json &args) {
     if (!g_town_ally_rules.owner.empty() && g_town_ally_rules.owner != mod_id && g_town_ally_rules.set) {
         return Failed("another mod (" + g_town_ally_rules.owner + ") already sets the town ally rules");
     }
-    // One storage for xiao_fp_height: the constant (game.constants_set); the town rules write the same entry.
+    // One storage for xiao_fp_height: the constant (game.constants_set); the town rules write the same entry, and
+    // only take back what a rules call itself wrote (a value from game.constants_set stays).
     ChronicleConstantWrite(g_town_ally_rules.owner, "xiao_fp_height", std::nullopt);
     g_town_ally_rules = rules.set ? std::move(rules) : TownAllyRules{};
     if (g_town_ally_rules.set && g_town_ally_rules.xiao_fp_height > 0.0f) {
@@ -1889,11 +1900,8 @@ ApiCallResult ClockAreasSet(std::string_view mod_id, const Json &args) {
     }
     if (areas.empty()) g_clock_areas.erase(std::string(mod_id));
     else g_clock_areas[std::string(mod_id)] = std::move(entry);
-    // The area walked now starts its clock at once.
-    if (InTownScene() && EditMapInfo != nullptr && EditMapInfo->time_stop != 0 &&
-        std::ranges::any_of(g_clock_areas, [](const auto &e) { return e.second.areas.contains(MapNo); })) {
-        EditMapInfo->time_stop = 0;
-    }
+    // The area walked now starts its clock at once; one taken out of the list stops again.
+    RefreshClockAreaTimeStop();
     return {ApiCallStatus::Ok, {{"areas", areas}}, {}};
 }
 
@@ -1951,11 +1959,10 @@ ApiCallResult TownBgmSilentEndSet(std::string_view mod_id, const Json &args) {
     }
     const double hour = args[0]["hour"].get<double>();
     if (!std::isfinite(hour) || hour < 4.0 || hour > 12.0) return Invalid("hour must be from 4 through 12");
-    if (!g_bgm_silent_owner.empty() && g_bgm_silent_owner != mod_id) {
-        return Failed("another mod (" + g_bgm_silent_owner + ") already sets the town music hour");
+    if (const std::string later = ChronicleConstantLaterHolder(mod_id, "town_bgm_start_hour"); !later.empty()) {
+        return Failed("the town music hour is set by mod '" + later + "', which loads later and wins");
     }
-    // One storage: the constant town_bgm_start_hour (game.constants_set); 11 is the game's, so it gives the hour back.
-    g_bgm_silent_owner = hour == 11.0 ? std::string() : std::string(mod_id);
+    // One storage: the constant town_bgm_start_hour (game.constants_set); 11 is the game's, so it gives this call's hour back.
     ChronicleConstantWrite(mod_id, "town_bgm_start_hour", hour == 11.0 ? std::nullopt : std::optional<double>(hour));
     return {ApiCallStatus::Ok, {{"hour", static_cast<float>(hour)}}, {}};
 }
@@ -1968,18 +1975,15 @@ ApiCallResult FishingBiteDistanceSet(std::string_view mod_id, const Json &args) 
     }
     const double distance = args[0]["distance"].get<double>();
     if (!std::isfinite(distance) || distance < 0.25 || distance > 8.0) return Invalid("distance must be from 0.25 through 8");
-    if (!g_fish_bite_owner.empty() && g_fish_bite_owner != mod_id) {
-        return Failed("another mod (" + g_fish_bite_owner + ") already sets the bite distance");
+    if (const std::string later = ChronicleConstantLaterHolder(mod_id, "fishing_bite_radius"); !later.empty()) {
+        return Failed("the bite distance is set by mod '" + later + "', which loads later and wins");
     }
-    // One storage: the constant fishing_bite_radius (game.constants_set); 1 is the game's, so it gives the distance back.
-    g_fish_bite_owner = distance == 1.0 ? std::string() : std::string(mod_id);
+    // One storage: the constant fishing_bite_radius (game.constants_set); 1 is the game's, so it gives this call's distance back.
     ChronicleConstantWrite(mod_id, "fishing_bite_radius", distance == 1.0 ? std::nullopt : std::optional<double>(distance));
     return {ApiCallStatus::Ok, {{"distance", static_cast<float>(distance)}}, {}};
 }
 
 void UnloadTownOps(std::string_view mod_id) {
-    if (mod_id.empty() || g_bgm_silent_owner == mod_id) { ChronicleConstantWrite(g_bgm_silent_owner, "town_bgm_start_hour", std::nullopt); g_bgm_silent_owner.clear(); }
-    if (mod_id.empty() || g_fish_bite_owner == mod_id) { ChronicleConstantWrite(g_fish_bite_owner, "fishing_bite_radius", std::nullopt); g_fish_bite_owner.clear(); }
     if (mod_id.empty() || g_town_ally_rules.owner == mod_id) ChronicleConstantWrite(g_town_ally_rules.owner, "xiao_fp_height", std::nullopt);
     const bool all = mod_id.empty();
     if (all) g_talk_option_provider_registered = false; // the test's dialog framework starts empty
@@ -1995,6 +1999,7 @@ void UnloadTownOps(std::string_view mod_id) {
         g_clock_areas.erase(std::string(mod_id));
         g_fish_visible_areas.erase(std::string(mod_id));
     }
+    RefreshClockAreaTimeStop(); // a cleared or unloaded area's clock stops again
     g_pending_talk_override_set = false;
 }
 
@@ -6165,7 +6170,6 @@ ApiCallResult QueryEntities(const Json &args) {
                             {"state", monster.state == -1 ? -1 : (monster.hp <= 0 ? 0 : (monster.state == 2 ? 2 : 1))}, // -1 empty, 0 dead, 1 dormant, 2 awake
                             {"player_distance", monster.player_distance},
                             {"revealed", monster.revealed != 0},
-                            {"player_distance", monster.player_distance},
                             {"definition", { {"kind", monster.kind}, {"family", monster.attachment_kind},
                                                {"name_id", monster.name_no}, {"drop_item", monster.drop_item} }},
                             {"health", { {"current", monster.hp}, {"maximum", monster.max_hp} }},
@@ -10504,17 +10508,34 @@ ApiCallResult SetDeepestFloor(const Json &args) {
     return {ApiCallStatus::Ok, {{"dungeon", dungeon}, {"previous", previous}, {"floor", floor}, {"changed", previous != floor}}, {}};
 }
 
-// dungeons.fountain_heal_set: the fountains (healing water) of the floor give no HP while it is off; thirst still refills.
+// dungeons.fountain_heal_set {enabled, thirst = true?}: the fountains (healing water) of the floor give no HP while enabled
+// is false. thirst = true (the default) still refills water; thirst = false stops the whole tick, HP and water, as
+// Enhanced's patch (PNACH RS-76: healingSpeed pinned at 10) does.
 std::string g_fountain_owner; // the mod that turned fountain healing off
+bool g_fountain_thirst = true;
 ApiCallResult SetFountainHeal(std::string_view owner, const Json &args) {
-    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != 1 || !args[0].contains("enabled") ||
+    const std::string usage = "expected {enabled = true or false, thirst = true or false (default true)}";
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !args[0].contains("enabled") ||
         !args[0]["enabled"].is_boolean()) {
-        return Invalid("expected {enabled = true or false}");
+        return Invalid(usage);
+    }
+    for (auto f = args[0].begin(); f != args[0].end(); ++f) {
+        if (f.key() != "enabled" && f.key() != "thirst") return Invalid(usage);
+    }
+    bool thirst = true;
+    if (args[0].contains("thirst")) {
+        if (!args[0]["thirst"].is_boolean()) return Invalid(usage);
+        thirst = args[0]["thirst"].get<bool>();
     }
     if (!g_fountain_owner.empty() && g_fountain_owner != owner) return Failed("another mod already turned fountain healing off");
-    if (args[0]["enabled"].get<bool>()) g_fountain_owner.clear();
-    else g_fountain_owner = std::string(owner);
-    return {ApiCallStatus::Ok, {{"enabled", g_fountain_owner.empty()}}, {}};
+    if (args[0]["enabled"].get<bool>()) {
+        g_fountain_owner.clear();
+        g_fountain_thirst = true;
+    } else {
+        g_fountain_owner = std::string(owner);
+        g_fountain_thirst = thirst;
+    }
+    return {ApiCallStatus::Ok, {{"enabled", g_fountain_owner.empty()}, {"thirst", g_fountain_thirst}}, {}};
 }
 
 // dungeons.bone_door_rule_set: with open_with = "square", a key-locked shortcut door (the Chronicle floors' bone/stone
@@ -10553,8 +10574,9 @@ ApiCallResult SetBattleBgmRule(std::string_view owner, const Json &args) {
 // dungeons.funds_circle_multiplier_set: the money circles' arithmetic. up: the money circle adds up * Gilda + 10 (the
 // game: 1.2); down: the loss circle takes down * Gilda (the game: 0.2). {} gives the game's back.
 // MERGED STORAGE: up is the items branch's game.constants_set trap_money_multiplier (the same per-mod entry, written through
-// ChronicleConstantWrite); when several mods set it, game.constants_set's order rule applies (the mod whose entry was created last wins), and trap_money_multiplier wins
-// over funds_circle_multiplier (ChronicleFundsCircleBonus). down has no constant and stays here.
+// ChronicleConstantWrite); when several mods set it, the later mod in load order wins (as for the native claims), and within one mod
+// trap_money_multiplier wins over funds_circle_multiplier (ChronicleFundsCircleBonus). down has no constant and stays here
+// (first come: another mod's down is refused).
 std::string g_circle_funds_owner;
 float g_circle_funds_down = 0.2f;
 ApiCallResult SetCircleFunds(std::string_view owner, const Json &args) {
@@ -10565,13 +10587,20 @@ ApiCallResult SetCircleFunds(std::string_view owner, const Json &args) {
         const double max = f.key() == "up" ? 10.0 : 1.0;
         if (!f.value().is_number() || !std::isfinite(f.value().get<double>()) || f.value().get<double>() < 0.0 || f.value().get<double>() > max) return Invalid(usage);
     }
-    if (!g_circle_funds_owner.empty() && g_circle_funds_owner != owner) return Failed("another mod already set the circle funds");
+    if (!g_circle_funds_owner.empty() && g_circle_funds_owner != owner && (args[0].empty() || args[0].contains("down"))) {
+        return Failed("another mod already set the circle funds loss");
+    }
+    if (args[0].contains("up")) {
+        if (const std::string later = ChronicleConstantLaterHolder(owner, "trap_money_multiplier"); !later.empty()) {
+            return Failed("the circle funds are set by mod '" + later + "', which loads later and wins");
+        }
+    }
     if (args[0].empty()) {
-        g_circle_funds_owner.clear();
+        if (g_circle_funds_owner == owner) g_circle_funds_owner.clear();
         ChronicleConstantWrite(owner, "trap_money_multiplier", std::nullopt);
-        g_circle_funds_down = 0.2f;
+        if (g_circle_funds_owner.empty()) g_circle_funds_down = 0.2f;
     } else {
-        g_circle_funds_owner = std::string(owner);
+        if (args[0].contains("down")) g_circle_funds_owner = std::string(owner);
         if (args[0].contains("up")) ChronicleConstantWrite(owner, "trap_money_multiplier", args[0]["up"].get<double>());
         if (args[0].contains("down")) g_circle_funds_down = args[0]["down"].get<float>();
     }
@@ -10630,10 +10659,17 @@ struct CircleEdit { int index = 0; int effect = 0; };
 struct FloorEditRequest {
     std::string owner;
     int side = 0; // 0 floor, 1 back floor
+    int dungeon = -1; // the dungeon and floor it was queued for (-1: queued outside a floor, stamped when one is built)
+    int floor = -1;
     std::vector<ChestEdit> chests;
     std::vector<CircleEdit> circles;
 };
 std::vector<FloorEditRequest> g_floor_edit_requests;
+// The floor the player is on (or is being built for): (dungeon, floor), or (-1, -1) outside a dungeon.
+std::pair<int, int> CurrentFloorTag() {
+    if (mode != GAME_MODE_DUNGEON || !UserStatus) return {-1, -1};
+    return {static_cast<int>(selectMapNo), static_cast<int>(UserStatus->cur_floor)};
+}
 
 bool IsMimicBox(const CDungeonMap *map, int chest) {
     for (const auto &event : map->events) {
@@ -10705,6 +10741,7 @@ ApiCallResult FinishFloorEdit(std::string_view owner, FloorEditRequest request, 
         applied["now"] = true;
         return {ApiCallStatus::Ok, std::move(applied), {}};
     }
+    std::tie(request.dungeon, request.floor) = CurrentFloorTag();
     g_floor_edit_requests.push_back(std::move(request));
     g_floor_edit_requests.back().owner = std::string(owner);
     return {ApiCallStatus::Ok, {{"queued", true}, {"applies", "once, when the floor's chests and circles are next laid down"}}, {}};
@@ -10819,7 +10856,8 @@ ApiCallResult SetClownRewards(std::string_view owner, const Json &args) {
 
 // ui.message_box {text, ms}: the dungeon's message window, as Dayuppy.DisplayMessage uses it; it replaces any message
 // showing. ^W ^Y ^B ^G ^O ^R switch the colour (white, yellow, blue, green, orange, red); a newline is a line.
-struct MessageBoxState { std::string owner, text; int frames = 0; };
+struct MessageBoxState { std::string owner, text; float remaining_ms = 0.0f; };
+constexpr float kMessageBoxDefaultFrameMs = 1000.0f / 60.0f; // a draw's length when the caller gives none
 MessageBoxState g_message_box;
 ApiCallResult OpenMessageBox(std::string_view owner, const Json &args) {
     const std::string usage = "expected {text (1-400 bytes), ms = 100..60000}";
@@ -10854,12 +10892,20 @@ ApiCallResult OpenMessageBox(std::string_view owner, const Json &args) {
         if (c == '{') coded += "{{";
         else coded += c;
     }
-    g_message_box = {std::string(owner), std::move(coded), std::max(1, static_cast<int>(std::lround(ms / 16.7)))};
+    g_message_box = {std::string(owner), std::move(coded), static_cast<float>(ms)};
     // the window is the game's: whatever it shows goes
     DngMessMan.message = -1;
     DngMessMan.timer = 0;
     DngMessMan.steev_window = false;
-    return {ApiCallStatus::Ok, {{"frames", g_message_box.frames}}, {}};
+    return {ApiCallStatus::Ok, {{"frames", static_cast<int>(std::ceil(g_message_box.remaining_ms / kMessageBoxDefaultFrameMs - 0.001f))}}, {}};
+}
+
+// ui.message_box_close {}: takes this mod's message box down now (the dungeon's own message comes back).
+ApiCallResult CloseMessageBox(std::string_view owner, const Json &args) {
+    if (!args.is_array() || !args.empty()) return Invalid("ui.message_box_close takes no arguments");
+    const bool was_up = g_message_box.remaining_ms > 0.0f && g_message_box.owner == owner;
+    if (was_up) g_message_box = {};
+    return {ApiCallStatus::Ok, {{"closed", was_up}}, {}};
 }
 
 // The Proceed option's two lines: the owner's, else the back floor's warning.
@@ -14381,10 +14427,10 @@ ApiCallResult SetShopPrice(std::string_view owner, const Json &args) {
     int buy_price = static_cast<std::uint16_t>(PriceList[price_idx].buy_price);
     int sell_price = static_cast<std::uint16_t>(PriceList[price_idx].sell_price);
     if (args[0].contains("buy_price") && !ReadBoundedInt(args[0], "buy_price", 0, 65535, buy_price)) {
-        return Invalid("buy_price must be an integer from 0 to 32767");
+        return Invalid("buy_price must be an integer from 0 to 65535");
     }
     if (args[0].contains("sell_price") && !ReadBoundedInt(args[0], "sell_price", 0, 65535, sell_price)) {
-        return Invalid("sell_price must be an integer from 0 to 32767");
+        return Invalid("sell_price must be an integer from 0 to 65535");
     }
     if (!g_original_shop_prices.contains(price_idx)) {
         g_original_shop_prices.emplace(price_idx, PriceList[price_idx]);
@@ -14850,6 +14896,7 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
     if (operation.path == "dungeons.circles_get") return GetCircles(args);
     if (operation.path == "dungeons.clown_rewards_set") return SetClownRewards(mod_id, args);
     if (operation.path == "ui.message_box") return OpenMessageBox(mod_id, args);
+    if (operation.path == "ui.message_box_close") return CloseMessageBox(mod_id, args);
     if (operation.path == "dungeons.set_quick_passage") return SetQuickPassage(mod_id, args);
     if (operation.path == "world.set_roads") return SetRoads(mod_id, args);
     if (operation.path == "dungeons.play_event") return PlayEvent(mod_id, args);
@@ -15651,11 +15698,11 @@ void ChronicleTownLoaded(int map_no) {
     if (map_no >= 0 && map_no < TOWN_COUNT) g_town_save_held[map_no] = false;
 }
 
+int g_town_last_map = -1; // the map the town character was last loaded for (reset with the session)
 void LoadChronicleTownCharacter() {
     // party.town_menu_rule_set reset_on_map_change: each map loaded starts with Toan walking, as Enhanced does.
-    static int s_last_map = -1;
-    if (g_town_menu_rule.allow && g_town_menu_rule.reset_on_map_change && s_last_map != MapNo) g_town_character = CHARA_TOAN;
-    s_last_map = MapNo;
+    if (g_town_menu_rule.allow && g_town_menu_rule.reset_on_map_change && g_town_last_map != MapNo) g_town_character = CHARA_TOAN;
+    g_town_last_map = MapNo;
     if (!TownCharacterAvailable(g_town_character)) g_town_character = CHARA_TOAN;
     static const char *const packs[6] = {
         "chara/c01d.chr", "dun/mainchara/c04b.chr", "dun/mainchara/c06b.chr",
@@ -16435,8 +16482,21 @@ float ApplyChroniclePlayerDamageFormula(float damage, int character_id, int weap
 }
 void ChroniclePrepareFloorGeneration(bool back_floor) {
     if (!SharedRuntime().Running() || !UserStatus) return;
+    // A floor is about to be built: edits queued for another floor are stale (the dungeon was left, or the floor
+    // changed). Those queued outside a floor belong to this one.
+    const int dungeon = selectMapNo, floor = UserStatus->cur_floor;
+    const auto stamp_and_drop = [dungeon, floor] {
+        std::erase_if(g_floor_edit_requests, [&](const FloorEditRequest &request) {
+            return request.dungeon >= 0 && (request.dungeon != dungeon || request.floor != floor);
+        });
+        for (FloorEditRequest &request : g_floor_edit_requests) {
+            if (request.dungeon < 0) { request.dungeon = dungeon; request.floor = floor; }
+        }
+    };
+    stamp_and_drop();
     SharedRuntime().Publish("game.dungeon.generating", {{"dungeon_id", selectMapNo}, {"floor_id", UserStatus->cur_floor}, {"back_floor", back_floor},
                                                         {"prebuild", ChronicleDungeonPrebuilding()}});
+    stamp_and_drop(); // what the handlers queued on this event
 }
 // The floor is built (once, after any rebuilds of a floor that couldn't be crossed): the seed it came from, which
 // dungeons.set_seed takes to build it again.
@@ -16446,7 +16506,9 @@ void ChronicleFloorEventsBuilt(CDungeonMap *map) {
     // MoonFactory: dungeons.chests_set, dungeons.circles_set
     if (!g_floor_edit_requests.empty()) {
         std::vector<FloorEditRequest> held;
+        const auto [dungeon, floor] = UserStatus ? std::pair<int, int>{selectMapNo, UserStatus->cur_floor} : std::pair<int, int>{-1, -1};
         for (FloorEditRequest &request : g_floor_edit_requests) {
+            if (request.dungeon >= 0 && dungeon >= 0 && (request.dungeon != dungeon || request.floor != floor)) continue; // for another floor: dropped
             if (request.side == side) ApplyFloorEdits(map, request);
             else held.push_back(std::move(request));
         }
@@ -17889,8 +17951,11 @@ bool ChronicleFloorSelectOff() { return !g_floor_select_owner.empty(); }
 
 // MoonFactory: dungeons.fountain_heal_set, dungeons.bone_door_rule_set, dungeons.funds_circle_multiplier_set
 bool  ChronicleFountainHealOff() { return !g_fountain_owner.empty(); }
+bool  ChronicleFountainThirstOff() { return !g_fountain_owner.empty() && !g_fountain_thirst; }
 bool  ChronicleBoneDoorSquare() { return !g_bone_door_owner.empty(); }
-bool  ChronicleBattleBgmCrossfadeSkip() { return !g_battle_bgm_rule_owner.empty(); }
+// One switch for PNACH 0x1AFFCC: dungeons.battle_bgm_rule_set and audio.se_mute_set group battle_bgm both skip the whole
+// battle crossfade (music and ambience).
+bool  ChronicleBattleBgmCrossfadeSkip() { return !g_battle_bgm_rule_owner.empty() || ChronicleBattleBgmOff(); }
 float ChronicleCircleFundsUp() { return ChronicleFundsCircleBonus(1.2f); }
 float ChronicleCircleFundsDown() { return g_circle_funds_down; }
 
@@ -17930,15 +17995,32 @@ void ChroniclePlayerChargeFlash(int level) {
                                                        {"frame", SharedRuntime().Frame()}});
 }
 // ui.message_box: the text on screen (false when none), and one frame of it drawn.
-bool ChronicleMessageBoxUp() { return g_message_box.frames > 0; }
+bool ChronicleMessageBoxUp() { return g_message_box.remaining_ms > 0.0f; }
 bool ChronicleMessageBoxText(std::string &text) {
-    if (g_message_box.frames <= 0) return false;
+    if (g_message_box.remaining_ms <= 0.0f) return false;
     text = g_message_box.text;
     return true;
 }
-void ChronicleMessageBoxShown() {
-    if (g_message_box.frames > 0 && --g_message_box.frames == 0) g_message_box = {};
+void ChronicleMessageBoxShown(float frame_ms) {
+    if (g_message_box.remaining_ms <= 0.0f) return;
+    if (!(frame_ms > 0.0f)) frame_ms = kMessageBoxDefaultFrameMs;
+    g_message_box.remaining_ms -= std::min(frame_ms, 250.0f);
+    if (g_message_box.remaining_ms <= 0.5f) g_message_box = {}; // within half a millisecond of the end
 }
+
+// Per-session state that must not outlive the session: called when the player quits to the title and when a save is
+// loaded (the mod starts its own session from game.save.loaded).
+void ChronicleSessionReset() {
+    g_floor_edit_requests.clear();
+    g_message_box = {};
+    g_talk_now = {};
+    g_talk_context = {};
+    g_town_last_map = -1;
+    g_clock_stopped_map = -1;
+    ChronicleWeaponRuntimeReset();
+}
+
+int ChronicleModLoadRank(std::string_view owner) { return ModLoadRank(owner); }
 
 // MoonFactory: game.return_to_title
 bool ChronicleTakeReturnToTitle() {
@@ -18576,7 +18658,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
                              "georama.atla_list", "georama.atla_collect", "georama.atla_spawn", "georama.satisfaction_get",
                              "locations.list", "locations.get", "locations.register",
                              "georama.request_set", "dungeons.list", "dungeons.get", "dungeons.register", "dungeons.set_layout", "dungeons.set_seed", "dungeons.set_opened_chests", "dungeons.chests_get", "dungeons.set_zones", "dungeons.zones_get", "dungeons.set_exits", "dungeons.warp", "dungeons.drop_gilda", "dungeons.enter_floor", "dungeons.set_arrival", "dungeons.set_exit_room", "dungeons.set_population", "dungeons.set_enemy_survival",
-                             "dungeons.floor_rules_get", "dungeons.floor_rules_set", "dungeons.floor_redirect", "dungeons.set_shortcuts", "dungeons.shortcuts_get", "dungeons.set_weapon_drops", "dungeons.chest_weapons_add", "dungeons.chest_weapons_clear", "dungeons.set_backrooms", "dungeons.set_story_exits", "dungeons.set_floor_select", "game.return_to_title", "dungeons.leave", "dungeons.limit_zone_set", "dungeons.limit_zone_get", "input.pad_get", "dungeons.deepest_floor_set", "dungeons.fountain_heal_set", "dungeons.bone_door_rule_set", "dungeons.battle_bgm_rule_set", "dungeons.funds_circle_multiplier_set", "effects.damage_number", "combat.orb_damage_set", "dungeons.chests_set", "dungeons.circles_set", "dungeons.circles_get", "dungeons.clown_rewards_set", "ui.message_box", "dungeons.set_quick_passage", "world.set_roads", "dungeons.play_event", "dungeons.set_npc_marks", "dungeons.set_npc_models", "dungeons.set_warden_room", "dungeons.set_character_blocks", "weapons.style_set", "weapons.style_clear", "effects.burst", "entities.tint", "entities.knockback", "dungeons.warden_room_get", "dungeons.warden_room_release", "dungeons.room_seal", "dungeons.room_release", "dungeons.zone_gate_open", "dungeons.set_rest_room", "dungeons.rest_room_get", "ui.choice_open", "ui.choice_close", "ui.map_open", "ui.map_close", "ui.sky_open", "ui.sky_close", "dungeons.map_snapshot", "dungeons.set_seen", "dungeons.set_waypoint", "ui.boss_card", "world.dungeon_npc_set", "world.dungeon_npc_clear", "world.ghost_get", "world.ghost_play", "ui.run_menu_set", "ui.run_menu_clear", "ui.run_menu_open", "ui.run_menu_close", "dungeons.loot_get", "dungeons.loot_override",
+                             "dungeons.floor_rules_get", "dungeons.floor_rules_set", "dungeons.floor_redirect", "dungeons.set_shortcuts", "dungeons.shortcuts_get", "dungeons.set_weapon_drops", "dungeons.chest_weapons_add", "dungeons.chest_weapons_clear", "dungeons.set_backrooms", "dungeons.set_story_exits", "dungeons.set_floor_select", "game.return_to_title", "dungeons.leave", "dungeons.limit_zone_set", "dungeons.limit_zone_get", "input.pad_get", "dungeons.deepest_floor_set", "dungeons.fountain_heal_set", "dungeons.bone_door_rule_set", "dungeons.battle_bgm_rule_set", "dungeons.funds_circle_multiplier_set", "effects.damage_number", "combat.orb_damage_set", "dungeons.chests_set", "dungeons.circles_set", "dungeons.circles_get", "dungeons.clown_rewards_set", "ui.message_box", "ui.message_box_close", "dungeons.set_quick_passage", "world.set_roads", "dungeons.play_event", "dungeons.set_npc_marks", "dungeons.set_npc_models", "dungeons.set_warden_room", "dungeons.set_character_blocks", "weapons.style_set", "weapons.style_clear", "effects.burst", "entities.tint", "entities.knockback", "dungeons.warden_room_get", "dungeons.warden_room_release", "dungeons.room_seal", "dungeons.room_release", "dungeons.zone_gate_open", "dungeons.set_rest_room", "dungeons.rest_room_get", "ui.choice_open", "ui.choice_close", "ui.map_open", "ui.map_close", "ui.sky_open", "ui.sky_close", "dungeons.map_snapshot", "dungeons.set_seen", "dungeons.set_waypoint", "ui.boss_card", "world.dungeon_npc_set", "world.dungeon_npc_clear", "world.ghost_get", "world.ghost_play", "ui.run_menu_set", "ui.run_menu_clear", "ui.run_menu_open", "ui.run_menu_close", "dungeons.loot_get", "dungeons.loot_override",
                              "dungeons.back_floor_get", "dungeons.back_floor_enter",
                              "world.register_dungeon",
                              "weapons.list", "weapons.get", "weapons.give", "weapons.register", "weapons.equip", "weapons.remove", "weapons.upgrade",
@@ -18723,11 +18805,14 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
         if (g_backroom_owner == mod_id) g_backroom_owner.clear();
         if (g_story_exit_owner == mod_id) g_story_exit_owner.clear();
         if (g_floor_select_owner == mod_id) g_floor_select_owner.clear();
-        if (g_fountain_owner == mod_id) g_fountain_owner.clear();
+        if (g_fountain_owner == mod_id) {
+            g_fountain_owner.clear();
+            g_fountain_thirst = true;
+        }
         if (g_bone_door_owner == mod_id) g_bone_door_owner.clear();
         if (g_battle_bgm_rule_owner == mod_id) g_battle_bgm_rule_owner.clear();
+        ChronicleConstantWrite(mod_id, "trap_money_multiplier", std::nullopt);
         if (g_circle_funds_owner == mod_id) {
-            ChronicleConstantWrite(mod_id, "trap_money_multiplier", std::nullopt);
             g_circle_funds_owner.clear();
             g_circle_funds_down = 0.2f;
         }

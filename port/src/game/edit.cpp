@@ -1,6 +1,5 @@
 #include "moonmod/game_hooks.hpp"
 #include "common.h"
-#include "moonmod/game_hooks.hpp"
 
 #include <libgraph.h>
 #include <libpkt.h>

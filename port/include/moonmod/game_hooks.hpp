@@ -226,6 +226,7 @@ bool ChronicleTakeReturnToTitle();
 // (a key-locked shortcut door opens to Square), dungeons.funds_circle_multiplier_set (the money circles' factors; the
 // game's are 1.2 and 0.2).
 bool  ChronicleFountainHealOff();
+bool  ChronicleFountainThirstOff(); // fountain_heal_set thirst = false: the healing tick does nothing, not even water
 bool  ChronicleBoneDoorSquare();
 // dungeons.battle_bgm_rule_set: true while the battle-BGM crossfade is skipped on non-last floors (RS-08).
 bool  ChronicleBattleBgmCrossfadeSkip();
@@ -246,7 +247,10 @@ void  ChroniclePlayerChargeRelease(int level); // the charge let go: released = 
 // ui.message_box: true while a mod's message is up (the game's own message hides meanwhile); its text; one frame drawn.
 bool  ChronicleMessageBoxUp();
 bool  ChronicleMessageBoxText(std::string &text);
-void  ChronicleMessageBoxShown();
+void  ChronicleMessageBoxShown(float frame_ms = 0.0f); // frame_ms: the real time this draw covers (0: 1/60 s)
+// Quit to title and save load: drops per-session mod state (queued floor edits, the message box, talk context, the weapon runtime).
+void  ChronicleSessionReset();
+void  ChronicleWeaponRuntimeReset();
 
 // The menus and the town.
 bool TakeManagerMenuOpenRequest();
@@ -372,13 +376,14 @@ float  ChronicleFundsCircleBonus(float retail);            // game.constants_set
 float  ChronicleTownBgmStartHour(float retail);            // game.constants_set town_bgm_start_hour
 float  ChronicleFishBiteRadius(float retail);              // game.constants_set fishing_bite_radius
 float  ChronicleXiaoFpHeight(float retail);                // game.constants_set xiao_fp_height
-float  ChronicleTownEyeHeight(float retail);               // the town first-person camera's height for the walking character
 // One storage for the shared constants: the typed ops (dungeons.funds_circle_multiplier_set, world.town_bgm_silent_end_set,
 // fishing.bite_distance_set, party.town_ally_rules_set xiao_fp_height) write the same per-mod entry that game.constants_set
-// does. Which mod wins when several set a name is game.constants_set's rule: the mod whose entry was created last (a mod
-// keeps its place in that order while it holds any constant). A mod's entries go when it unloads, and a mod's entries go when it unloads. A nullopt value removes this mod's entry.
+// does. The mod that loads last (ModLoadRank) wins a name several mods set; a typed op's value is marked typed, so a nullopt
+// value (and an unload of the typed op) removes only what a typed op wrote, never a value the mod gave game.constants_set.
 // name: one of the game.constants_set keys; values are validated by the caller's op.
 void   ChronicleConstantWrite(std::string_view owner, std::string_view name, std::optional<double> value);
+std::string ChronicleConstantLaterHolder(std::string_view owner, std::string_view name); // a later-loading mod that holds the constant, or empty
+int    ChronicleModLoadRank(std::string_view owner); // the mod's place in the load order (later = higher); unlisted mods rank after listed ones
 int    ChronicleWeaponRuntimeAttack(int chara, int slot, int item_no, int computed); // player.weapon_runtime_set
 void   MoonModNoteNativeItemUse(int item_no, int chara);   // the item menu used an item: game.item_used native = true
 

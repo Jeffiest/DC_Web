@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -265,6 +266,7 @@ bool ShrineWaterDry() {
 
 void HealingWater() {
     if (CheckHealZone() || CheckHealingWater()) {
+        if (moonmod::ChronicleFountainThirstOff()) return; // MoonFactory: fountain_heal_set thirst = false: no HP, no water (PNACH RS-76)
         // MoonMod (set_zones shrine_heal = false): a shrine's water quenches thirst; the mod's rest heals.
         const bool dry = ShrineWaterDry();
         if (healingSpeed <= 0) {
@@ -407,15 +409,14 @@ float SetBattleStyle(int map_no, int preserve_bgm) {
     }
 
     if (map_no != 5) {
-        if (!IsLastFloor(map_no, UserStatus->cur_floor) && !moonmod::ChronicleBattleBgmCrossfadeSkip()) { // MoonFactory: dungeons.battle_bgm_rule_set (RS-08)
+        if (!IsLastFloor(map_no, UserStatus->cur_floor) && !moonmod::ChronicleBattleBgmCrossfadeSkip()) { // MoonFactory: dungeons.battle_bgm_rule_set or audio.se_mute_set battle_bgm: one switch, Enhanced's PNACH 0x1AFFCC (RS-08)
             BtBattleMusic_Excg(nearest, &bgm_volume, &ambient_volume);
 
             if (ambient_volume > 0.0f) {
                 SndAmbientPlay(0);
             }
 
-            // MoonFactory: audio.se_mute_set battle_bgm keeps the floor's music playing (Enhanced's PNACH 0x1AFFCC).
-            if (preserve_bgm == 0 && !moonmod::ChronicleBattleBgmOff()) {
+            if (preserve_bgm == 0) {
                 SndSetBgmVolf(bgm_volume);
             }
 
@@ -1065,9 +1066,14 @@ void DrawModNotice(bool native_busy) {
 }
 
 void DrawModMessageBox(bool blocked) {
+    // The real time since the last call, so the box lasts its ms at any frame rate (a gap while nothing is up counts as one frame).
+    static auto last_call = std::chrono::steady_clock::now();
+    const auto  now = std::chrono::steady_clock::now();
+    const float draw_ms = std::chrono::duration<float, std::milli>(now - last_call).count();
+    last_call = now;
     std::string text;
     if (!moonmod::ChronicleMessageBoxText(text) || blocked) return;
-    moonmod::ChronicleMessageBoxShown();
+    moonmod::ChronicleMessageBoxShown(draw_ms < 1.0f || draw_ms > 250.0f ? 0.0f : draw_ms);
     static dc::text::GameText box;
     static std::string        shown;
     static bool               configured = false;

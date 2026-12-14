@@ -9,6 +9,9 @@
 
 #include "dialog/framework.hpp"
 #include "editloop.hpp"
+#include "clsmes.hpp"
+#include "editloop3.hpp"
+#include "moonmod/editloop_moonmod.hpp"
 #include "fish.hpp"
 #include "main.hpp"
 #include "mainselect.hpp"
@@ -277,24 +280,82 @@ TEST_F(TownOpsFixture, FishingOps) {
     EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteDistance(1.0f), 1.0f);
 }
 
-// The typed town ops and game.constants_set are one storage (the constants): the last mod to write wins.
+// The typed town ops and game.constants_set are one storage (the constants); the winner is the later mod in load order.
 TEST_F(TownOpsFixture, TypedOpsShareTheConstantsStorage) {
+    moonmod::SetChronicleModLoadOrderForTests({"a", "b"});
     ASSERT_EQ(Call("a", "world.town_bgm_silent_end_set", {{"hour", 9.0}}).status, ApiCallStatus::Ok);
     EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmStartHour(11.0f), 9.0f);
     ASSERT_EQ(Call("b", "game.constants_set", {{"town_bgm_start_hour", 7.0}, {"fishing_bite_radius", 3.0}}).status, ApiCallStatus::Ok);
     EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmSilentEnd(11.0f), 7.0f);
     EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteDistance(1.0f), 3.0f);
+    // b loads after a: a's typed call is refused while b holds the constant, and b wins whatever was written last
+    const auto refused = Call("a", "fishing.bite_distance_set", {{"distance", 2.0}});
+    EXPECT_EQ(refused.status, ApiCallStatus::Failed);
+    EXPECT_NE(refused.message.find("'b'"), std::string::npos);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 3.0f);
+    config.api_owner_unloaded("b");
     ASSERT_EQ(Call("a", "fishing.bite_distance_set", {{"distance", 2.0}}).status, ApiCallStatus::Ok);
-    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 3.0f); // b entered the constants after a: b wins while it holds one
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 2.0f);
+    // the later mod's typed call takes over from a game.constants_set / typed value of the earlier mod
+    ASSERT_EQ(Call("b", "fishing.bite_distance_set", {{"distance", 4.0}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 4.0f);
     config.api_owner_unloaded("b");
     EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 2.0f); // a's typed op still stands
+
+    // A typed op takes back only what it set: a value from game.constants_set stays.
+    ASSERT_EQ(Call("a", "game.constants_set", {{"xiao_fp_height", 6.0}}).status, ApiCallStatus::Ok);
+    ASSERT_EQ(Call("a", "party.town_ally_rules_set", {{"stairs", true}}).status, ApiCallStatus::Ok); // no xiao_fp_height
+    EXPECT_FLOAT_EQ(moonmod::ChronicleXiaoFpHeight(14.0f), 6.0f);
     ASSERT_EQ(Call("a", "party.town_ally_rules_set", {{"xiao_fp_height", 5.0}}).status, ApiCallStatus::Ok);
     EXPECT_FLOAT_EQ(moonmod::ChronicleXiaoFpHeight(14.0f), 5.0f);
     ASSERT_EQ(Call("a", "party.town_ally_rules_set", Json::object()).status, ApiCallStatus::Ok);
-    EXPECT_FLOAT_EQ(moonmod::ChronicleXiaoFpHeight(14.0f), 14.0f);
-    config.api_owner_unloaded("a");
-    EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmStartHour(11.0f), 11.0f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleXiaoFpHeight(14.0f), 14.0f); // the typed value went with the rules
+
+    // The typed ops of a mod do not erase what the same mod set with game.constants_set.
+    ASSERT_EQ(Call("a", "game.constants_set", {{"town_bgm_start_hour", 8.0}, {"fishing_bite_radius", 2.5}}).status, ApiCallStatus::Ok);
+    ASSERT_EQ(Call("a", "fishing.bite_distance_set", {{"distance", 1}}).status, ApiCallStatus::Ok);  // 1 gives "this call's" value back
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 2.5f);
+    ASSERT_EQ(Call("a", "world.town_bgm_silent_end_set", {{"hour", 11}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmStartHour(11.0f), 8.0f);
+
+    // game.constants_clear frees the constants for another mod's typed call (no stale owner is left)
+    ASSERT_EQ(Call("a", "game.constants_clear", Json::object()).status, ApiCallStatus::Ok);
     EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 1.0f);
+    ASSERT_EQ(Call("b", "fishing.bite_distance_set", {{"distance", 3.0}}).status, ApiCallStatus::Ok);
+    ASSERT_EQ(Call("b", "world.town_bgm_silent_end_set", {{"hour", 6.0}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 3.0f);
+    config.api_owner_unloaded("b");
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 1.0f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmStartHour(11.0f), 11.0f);
+
+    // trap_money_multiplier does not beat the later mod's funds_circle_multiplier
+    ASSERT_EQ(Call("a", "game.constants_set", {{"trap_money_multiplier", 4.0}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFundsCircleBonus(1.2f), 4.0f);
+    ASSERT_EQ(Call("b", "game.constants_set", {{"funds_circle_multiplier", 3.0}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFundsCircleBonus(1.2f), 2.0f); // b: total 3.0 -> bonus 2.0
+    config.api_owner_unloaded("b");
+    config.api_owner_unloaded("a");
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFundsCircleBonus(1.2f), 1.2f);
+    moonmod::SetChronicleModLoadOrderForTests({});
+}
+
+// A clock area runs the map's clock; taking the area out (or unloading) stops it again.
+TEST_F(TownOpsFixture, ClockAreaTimeStopComesBackWhenTheAreaGoes) {
+    EDIT_MAP_INFO info{};
+    EDIT_MAP_INFO *previous = EditMapInfo;
+    EditMapInfo = &info;
+    mode = GAME_MODE_EDIT;
+    MapNo = 23;
+    info.time_stop = 1;
+    ASSERT_EQ(Call("a", "world.clock_areas_set", {{"areas", {23}}}).status, ApiCallStatus::Ok);
+    EXPECT_EQ(info.time_stop, 0);
+    ASSERT_EQ(Call("a", "world.clock_areas_set", {{"areas", {40}}}).status, ApiCallStatus::Ok); // 23 is out
+    EXPECT_NE(info.time_stop, 0);
+    ASSERT_EQ(Call("a", "world.clock_areas_set", {{"areas", {23}}}).status, ApiCallStatus::Ok);
+    EXPECT_EQ(info.time_stop, 0);
+    config.api_owner_unloaded("a");
+    EXPECT_NE(info.time_stop, 0);
+    EditMapInfo = previous;
 }
 
 // The bite radius is the compare in BiteHook (PNACH 0x240364, taking the hook); EatFood (nibbling the bait) keeps 1.0.
@@ -317,6 +378,50 @@ TEST_F(TownOpsFixture, BiteRadiusIsInBiteHookNotEatFood) {
     EXPECT_EQ(fish->EatFood(), 0);
     config.api_owner_unloaded("a");
     EXPECT_EQ(fish->BiteHook(), 0);
+}
+
+// A talk cut off without EdCloseTalkMes: the next talk on the same map gets the villagers' buffer back; a map change
+// only forgets the saved pointer (it belongs to the old map's message file).
+TEST_F(TownOpsFixture, CutOffTalkOverrideIsUndoneOrForgotten) {
+    short own[4] = {}, other[4] = {};
+    short *const kept = EditMes1.buff;
+    EditMes1.SetBuff(other);
+    EdTalkOverrideBeginForTests(own);
+    EXPECT_TRUE(EdTalkOverrideActive());
+    EdTalkOverrideRestore(); // what EdTalkModeInit does first
+    EXPECT_FALSE(EdTalkOverrideActive());
+    EXPECT_EQ(EditMes1.buff, own);
+    EditMes1.SetBuff(other);
+    EdTalkOverrideBeginForTests(own);
+    EdTalkOverrideAbandon(); // a new map's message file is loaded: the saved pointer is stale
+    EXPECT_FALSE(EdTalkOverrideActive());
+    EXPECT_EQ(EditMes1.buff, other);
+    EdTalkOverrideRestore(); // nothing to undo
+    EXPECT_EQ(EditMes1.buff, other);
+    EditMes1.buff = kept;
+}
+
+// characters.villager_chat: peeking keeps the request until the talk really starts.
+TEST_F(TownOpsFixture, VillagerChatRequestIsKeptUntilTaken) {
+    ChronicleRequestVillagerChat(3);
+    EXPECT_EQ(ChronicleVillagerChatPending(), 3);
+    EXPECT_EQ(ChronicleVillagerChatPending(), 3); // a frame that could not talk leaves it
+    EXPECT_EQ(ChronicleTakeVillagerChat(), 3);
+    EXPECT_EQ(ChronicleVillagerChatPending(), -1);
+}
+
+// event_blocks: -1 asks "is there a block without a program" (the door check before its side effects); a block with a
+// program does not answer it.
+TEST_F(TownOpsFixture, ProgramlessEventBlockIsAskedBeforeADoorRuns) {
+    mode = GAME_MODE_EDIT;
+    MapNo = 3;
+    moonmod::SetChronicleTownWalkerForTests(1);
+    ASSERT_EQ(Call("a", "party.town_ally_rules_set", {{"event_blocks", Json::array({Json{{"map", 3}, {"program", 77}}})}}).status, ApiCallStatus::Ok);
+    EXPECT_FALSE(moonmod::ChronicleTownEventBlocked(-1, ""));
+    EXPECT_TRUE(moonmod::ChronicleTownEventBlocked(77, ""));
+    ASSERT_EQ(Call("a", "party.town_ally_rules_set", {{"event_blocks", Json::array({Json{{"map", 3}, {"interior", "i04h01"}}})}}).status, ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleTownEventBlocked(-1, "i04h01"));
+    EXPECT_FALSE(moonmod::ChronicleTownEventBlocked(-1, "i04h02"));
 }
 
 TEST_F(TownOpsFixture, WorldGetHasANullAreaBeforeTheFirstDungeon) {

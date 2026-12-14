@@ -436,6 +436,7 @@ void ReturnToTitle() {
     GamePad.KeyLock(0);
     MGSetBGColor(0.0f, 0.0f, 0.0f, 128.0f);
     StartEventNo = -1;
+    moonmod::ChronicleSessionReset(); // per-session mod state does not carry into the next save
     MapJump(800, -1);
 }
 

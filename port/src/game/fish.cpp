@@ -1,6 +1,5 @@
 #include "moonmod/game_hooks.hpp"
 #include "fish.hpp"
-#include "moonmod/game_hooks.hpp"
 
 #include <libvu0.h>
 
