@@ -429,7 +429,7 @@ constexpr EventSpec kEventCatalog[] = {
     {"game.scene.entered", "scene", "both", "A scene finished initialization."},
     {"game.dungeon.generating", "dungeons", "both", "Before a Chronicle procedural floor is generated; dungeon_id, floor_id, back_floor."},
     {"game.dungeon.generated", "dungeons", "chronicle", "A Chronicle procedural floor was built; dungeon_id, floor_id, back_floor, floor_seed (dungeons.set_seed builds it again), room_count."},
-    {"game.world.location_changed", "world", "both", "A world location changed; published at scene initialization when detectable and polled within scenes."},
+    {"game.world.location_changed", "world", "both", "A world location changed (also carries map_no in towns and houses); published at scene initialization when detectable and polled within scenes."},
     {"game.item_used", "items", "both", "A mod API item-use call completed."},
     {"game.player.thirst_changed", "player", "chronicle", "The active character's Chronicle water gauge changed, drained empty, or was restored."},
     {"game.photo.taken", "photos", "chronicle-two", "Max took a photo; reports its subject, map, and scoop or idea recognition state."},
