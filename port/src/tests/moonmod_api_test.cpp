@@ -21,6 +21,8 @@
 #include "moonmod/chronicle_adapter.hpp"
 #include "moonmod/game_hooks.hpp"
 #include "moonmod/engine_ops.hpp"
+#include "game/shop.hpp"
+#include "game/itemdata.hpp"
 #include "dungeonmap.hpp"
 #include "userstatus.hpp"
 #include "moonmod/runtime.hpp"
