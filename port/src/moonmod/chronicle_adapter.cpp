@@ -2827,6 +2827,7 @@ ApiCallResult GetWorld(const Json &args) {
                     {"time", {{"fraction", native_time / 12.0f}, {"native_time", native_time},
                                {"native_cycle_hours", 12}}} };
     if (in_dungeon && NowDngMap != nullptr) {
+        if (NowMonstorUnit != nullptr) result["monsters_left"] = NowMonstorUnit->GetMonstorNum(); // MoonFactory
         result["room_count"] = NowDngMap->room_num;
         result["floor_seed"] = NowDngMap->map_seed;
         result["back_floor"] = NowDngMap == &UraDungeonMap;
@@ -4296,16 +4297,23 @@ ApiCallResult SetOpenedChests(const Json &args) {
 // dungeons.chests_get: the chests on the floor the player is on, by the numbers game.chest.opened and
 // dungeons.set_opened_chests use. A mimic's box is listed with mimic = true.
 ApiCallResult GetChests(const Json &args) {
-    if (!args.is_array() || args.size() > 1 || (args.size() == 1 && !(args[0].is_object() && args[0].empty()))) {
-        return Invalid("dungeons.chests_get takes no arguments");
+    if (!args.is_array() || args.size() > 1 || (args.size() == 1 && (!args[0].is_object() || args[0].size() > 1 ||
+                                                                     (args[0].size() == 1 && !args[0].contains("back_floor"))))) {
+        return Invalid("expected no arguments or {back_floor = true or false}");
     }
     if (!NowDngMap || !UserStatus || mode != GAME_MODE_DUNGEON) return Failed("no dungeon floor is loaded");
+    // MoonFactory: back_floor names the side; the default is the floor the player is on
+    CDungeonMap *floor_map = NowDngMap;
+    if (args.size() == 1 && args[0].contains("back_floor")) {
+        if (!args[0]["back_floor"].is_boolean()) return Invalid("back_floor must be true or false");
+        floor_map = args[0]["back_floor"].get<bool>() ? &UraDungeonMap : &MainDungeonMap;
+    }
     Json chests = Json::array();
     for (int chest = 0; chest < DNG_BOX_MAX; ++chest) {
-        const auto &box = NowDngMap->boxes[chest];
+        const auto &box = floor_map->boxes[chest];
         if (box.used == 0) continue;
         bool openable = false;
-        for (const auto &event : NowDngMap->events) {
+        for (const auto &event : floor_map->events) {
             if (event.index == chest && event.kind == DNG_EVENT_MIMIC) { openable = false; break; }
             if (event.index == chest && event.kind == DNG_EVENT_TREASURE_BOX) openable = true;
         }
@@ -4313,7 +4321,7 @@ ApiCallResult GetChests(const Json &args) {
         chests.push_back({{"chest", chest}, {"large", box.kind == TREASURE_BOX_LARGE}, {"opened", box.closed == 0},
                           {"item_id", box.item_no}, {"trap", box.trap_no}, {"mimic", mimic}, {"x", box.pos[0]}, {"z", box.pos[2]}});
     }
-    return {ApiCallStatus::Ok, {{"back_floor", NowDngMap == &UraDungeonMap}, {"chests", chests}}, {}};
+    return {ApiCallStatus::Ok, {{"back_floor", floor_map == &UraDungeonMap}, {"chests", chests}}, {}};
 }
 
 // dungeons.set_seed: the next floor built for the first time is built from this seed (once), so a mod that keeps a
@@ -4718,9 +4726,9 @@ ApiCallResult SetEntityStats(const Json &args) {
         return Failed("the entity handle is stale because its monster slot was reused");
     }
     MONSTOR &monster = unit->monster[slot];
-    if (monster.state != 2 || monster.hp <= 0 || monster.max_hp <= 0 || monster.hp > monster.max_hp ||
-        monster.revealed == 0) {
-        return Failed("stats can only be changed on a live, revealed Chronicle enemy");
+    // MoonFactory: a dormant monster (state other than 2, or not yet revealed) can be changed too
+    if (monster.state == -1 || monster.hp <= 0 || monster.max_hp <= 0 || monster.hp > monster.max_hp) {
+        return Failed("stats can only be changed on a live Chronicle enemy (dormant ones included)");
     }
     const int hp_before = monster.hp;
     const int max_hp_before = monster.max_hp;
@@ -4826,7 +4834,7 @@ ApiCallResult SetEntityScriptInt(const Json &args) {
 ApiCallResult SetEntityScale(std::string_view owner, const Json &args) {
     if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !args[0].contains("entity") ||
         !args[0].contains("scale")) {
-        return Invalid("expected {entity = generation_checked_handle, scale = multiplier from 0.5 to 3.0}");
+        return Invalid("expected {entity = generation_checked_handle, scale = multiplier from 0.05 to 3.0}");
     }
     for (auto field = args[0].begin(); field != args[0].end(); ++field) {
         if (field.key() != "entity" && field.key() != "scale") return Invalid("entities.scale_set accepts only entity and scale");
@@ -4837,10 +4845,10 @@ ApiCallResult SetEntityScale(std::string_view owner, const Json &args) {
     if (!ReadId(args[0]["entity"], handle) || !ReadMonsterHandle(handle, slot, generation)) {
         return Invalid("entity must be a generation-checked Chronicle monster handle");
     }
-    if (!args[0]["scale"].is_number()) return Invalid("scale must be a finite multiplier from 0.5 to 3.0");
+    if (!args[0]["scale"].is_number()) return Invalid("scale must be a finite multiplier from 0.05 to 3.0");
     const double requested = args[0]["scale"].get<double>();
-    if (!std::isfinite(requested) || requested < 0.5 || requested > 3.0) {
-        return Invalid("scale must be a finite multiplier from 0.5 to 3.0");
+    if (!std::isfinite(requested) || requested < 0.05 || requested > 3.0) {
+        return Invalid("scale must be a finite multiplier from 0.05 to 3.0");
     }
     CDngStatusData *status = CurrentStatus();
     CMonstorUnit *unit = NowMonstorUnit;
@@ -4848,8 +4856,8 @@ ApiCallResult SetEntityScale(std::string_view owner, const Json &args) {
     PrepareMonsterHandleUnit(unit);
     if (EnsureMonsterHandleGeneration(unit, slot) != generation) return Failed("the entity handle is stale because its monster slot was reused");
     const MONSTOR &monster = unit->monster[slot];
-    if (monster.state != 2 || monster.hp <= 0 || monster.revealed == 0) {
-        return Failed("scale can only be changed on a live, revealed Chronicle enemy");
+    if (monster.state == -1 || monster.hp <= 0) { // MoonFactory: dormant monsters too
+        return Failed("scale can only be changed on a live Chronicle enemy");
     }
     ChronicleEntityScaleRecord &record = g_monster_scale_records[slot];
     if (record.generation != generation || record.unit != unit) {
@@ -5211,7 +5219,7 @@ ApiCallResult GetCombat(const Json &args) {
     Json enemies = Json::array();
     for (int slot = 0; slot < MONSTOR_SLOT_MAX; ++slot) {
         const MONSTOR &monster = NowMonstorUnit->monster[slot];
-        if (monster.state != 2 || monster.hp <= 0) continue;
+        if (all_slots ? false : (monster.state != 2 || monster.hp <= 0)) continue;
         const std::uint32_t generation = EnsureMonsterHandleGeneration(NowMonstorUnit, slot);
         enemies.push_back({{"id", "chronicle:monster-slot:" + std::to_string(slot)},
                            {"entity_id", MonsterHandleId(slot, generation)},
@@ -5434,11 +5442,16 @@ ApiCallResult HealCombatEnemy(const Json &args) {
 
 ApiCallResult QueryEntities(const Json &args) {
     if (!args.is_array() || args.size() > 1 || (args.size() == 1 && !args[0].is_object())) {
-        return Invalid("expected no arguments or {type = 'monster'}");
+        return Invalid("expected no arguments or {type = 'monster', all = false}");
     }
+    bool all_slots = false; // MoonFactory: all = true lists every monster of the floor, dormant ones too, with their state
     if (!args.empty()) {
         for (auto field = args[0].begin(); field != args[0].end(); ++field) {
-            if (field.key() != "type") return Invalid("unsupported entity query filter");
+            if (field.key() != "type" && field.key() != "all") return Invalid("unsupported entity query filter");
+        }
+        if (args[0].contains("all")) {
+            if (!args[0]["all"].is_boolean()) return Invalid("all must be true or false");
+            all_slots = args[0]["all"].get<bool>();
         }
         const auto type = args[0].find("type");
         if (type != args[0].end() && (!type->is_string() || type->get<std::string>() != "monster")) {
@@ -5462,6 +5475,8 @@ ApiCallResult QueryEntities(const Json &args) {
                        {"entity_id", MonsterHandleId(slot, generation)},
                             {"type", "monster"},
                             {"slot", slot},
+                            {"state", monster.state == -1 ? -1 : (monster.hp <= 0 ? 0 : (monster.state == 2 ? 2 : 1))}, // -1 empty, 0 dead, 1 dormant, 2 awake
+                            {"player_distance", monster.player_distance},
                             {"revealed", monster.revealed != 0},
                             {"definition", { {"kind", monster.kind}, {"family", monster.attachment_kind},
                                                {"name_id", monster.name_no}, {"drop_item", monster.drop_item} }},
@@ -6384,10 +6399,10 @@ ApiCallResult GetQuickItemSlots(const Json &args) {
                                           ? GetCommonItemInfo(item_no)
                                           : nullptr;
         if (common == nullptr || common->kind != ITEMKIND_ITEM) {
-            slots.push_back({{"slot", index + 1}, {"item_no", nullptr}, {"id", nullptr}, {"count", 0}});
+            slots.push_back({{"slot", index + 1}, {"item_no", nullptr}, {"id", nullptr}, {"count", 0}, {"selected", itemNowSel == index + 1}});
             continue;
         }
-        slots.push_back({{"slot", index + 1}, {"item_no", item_no}, {"id", ItemStableId(item_no)}, {"count", count}});
+        slots.push_back({{"slot", index + 1}, {"item_no", item_no}, {"id", ItemStableId(item_no)}, {"count", count}, {"selected", itemNowSel == index + 1}});
     }
     return {ApiCallStatus::Ok, std::move(slots), {}};
 }
@@ -7663,8 +7678,17 @@ ApiCallResult RemoveItems(const Json &args) {
     }
     const Json &query = args[0];
     int item_no = 0;
-    if (!ReadItemNumber(query, item_no)) {
-        return Invalid("expected a Chronicle item number or stable item id");
+    // MoonFactory: {selected = true} takes from the selected quick slot (items.quick_slots `selected`)
+    if (query.contains("quick_slot") || (query.contains("selected") && query["selected"].is_boolean() && query["selected"].get<bool>())) {
+        CDngStatusData *quick = CurrentStatus();
+        if (quick == nullptr) return Failed("the game has no active save inventory");
+        int quick_slot = itemNowSel;
+        if (query.contains("quick_slot") && !ReadBoundedInt(query, "quick_slot", 1, 3, quick_slot)) return Invalid("quick_slot is 1-3");
+        if (quick_slot < 1 || quick_slot > 3) return Failed("no quick slot is selected");
+        item_no = quick->item_pack.quick_item_slot[quick_slot - 1];
+        if (quick->item_pack.quick_item_qty[quick_slot - 1] <= 0) return Failed("that quick slot is empty");
+    } else if (!ReadItemNumber(query, item_no)) {
+        return Invalid("expected a Chronicle item number or stable item id, or {quick_slot = 1-3} (or {selected = true}: the selected slot)");
     }
     const COM_ITEM_INFO *common = GetCommonItemInfo(item_no);
     const ITEM_DATA *item = GetItemData(item_no);
@@ -9699,6 +9723,31 @@ bool NoArguments(const Json &args) {
     return args.is_array() && (args.empty() || (args.size() == 1 && args[0].is_object() && args[0].empty()));
 }
 
+// dungeons.limit_zone_set {dungeon = 0-5, floor = 0-24, zone}: the restriction zone of a floor (the save keeps it): -1 or
+// 255 none, 0-5 only that character fights, 10 no weapon change, 11 thirst. dungeons.limit_zone_get {dungeon, floor}.
+ApiCallResult LimitZone(const Json &args, bool set) {
+    const std::string usage = set ? "expected {dungeon = 0-5, floor = 0-24, zone = -1 (or 255), 0-5, 10 or 11}" : "expected {dungeon = 0-5, floor = 0-24}";
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != (set ? 3u : 2u)) return Invalid(usage);
+    int dungeon = 0, floor = 0, zone = -1;
+    if (!ReadBoundedInt(args[0], "dungeon", 0, 5, dungeon) || !ReadBoundedInt(args[0], "floor", 0, 24, floor)) return Invalid(usage);
+    CDngStatusData *status = CurrentStatus();
+    if (status == nullptr) return Failed("the game has no active save data");
+    const int previous = static_cast<int>(static_cast<signed char>(status->res_limit_zone_id[dungeon][floor]));
+    if (set) {
+        if (!ReadBoundedInt(args[0], "zone", -1, 255, zone)) return Invalid(usage);
+        if (zone == 255) zone = -1;
+        if (zone != -1 && !(zone >= 0 && zone <= 5) && zone != 10 && zone != 11) return Invalid(usage);
+        status->res_limit_zone_id[dungeon][floor] = static_cast<char>(zone);
+    }
+    return {ApiCallStatus::Ok, {{"dungeon", dungeon}, {"floor", floor}, {"zone", set ? zone : previous}, {"previous", previous}}, {}};
+}
+
+// input.pad_get: the game's own pad word, keyboard and gamepad together (PAD_* bits): on (held) and down (pressed this frame).
+ApiCallResult GetPadWord(const Json &args) {
+    if (!NoArguments(args)) return Invalid("input.pad_get takes no arguments");
+    return {ApiCallStatus::Ok, {{"buttons", GamePad.GetPadOn()}, {"on", GamePad.GetPadOn()}, {"down", GamePad.GetPadDown()}}, {}};
+}
+
 // dungeons.leave: leave the dungeon for its town at once, from a floor or from the floor menu (what the PS2 debug
 // command 170 does). From a floor the game's own exit fade runs; from the floor menu the menu closes and the town loads.
 ApiCallResult LeaveDungeon(const Json &args) {
@@ -9714,7 +9763,7 @@ ApiCallResult LeaveDungeon(const Json &args) {
         return {ApiCallStatus::Ok, {{"queued", true}, {"from", "floor_select"}}, {}};
     }
     if (gameTask != GAME_TASK_PLAY || BtGameModeFlag != BT_GAME_MODE_PLAY) return Failed("the party can leave only while playing a floor, or from the floor menu");
-    gameTask = GAME_TASK_EXIT_FADE_START;
+    gameTask = GAME_TASK_ESCAPE_INIT; // the game's own escape: its light, then the exit fade to the dungeon's town
     return {ApiCallStatus::Ok, {{"queued", true}, {"from", "floor"}}, {}};
 }
 
@@ -13958,6 +14007,9 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
     if (operation.path == "dungeons.set_floor_select") return SetFloorSelect(mod_id, args);
     if (operation.path == "game.return_to_title") return ReturnToTitle(args);
     if (operation.path == "dungeons.leave") return LeaveDungeon(args);
+    if (operation.path == "dungeons.limit_zone_set") return LimitZone(args, true);
+    if (operation.path == "dungeons.limit_zone_get") return LimitZone(args, false);
+    if (operation.path == "input.pad_get") return GetPadWord(args);
     if (operation.path == "dungeons.deepest_floor_set") return SetDeepestFloor(args);
     if (operation.path == "dungeons.fountain_heal_set") return SetFountainHeal(mod_id, args);
     if (operation.path == "dungeons.bone_door_rule_set") return SetBoneDoorRule(mod_id, args);
@@ -17015,6 +17067,18 @@ void ChronicleLeftByEscape(const char *via) {
                                                               {"frame", SharedRuntime().Frame()}});
 }
 // game.player.charge: a charge reached a flash (Toan's two levels, Ruby's, Ungaga's full one).
+// The charge was let go: the orbs it fired (Ruby's, by their slot in the orb pool) are named so a mod can bind damage to them.
+void ChroniclePlayerChargeRelease(int level) {
+    if (!SharedRuntime().Running() || !UserStatus || UserStatus->cur_chara < 0 || UserStatus->cur_chara >= CharaCount()) return;
+    Json orbs = Json::array();
+    if (NowMainEffect != nullptr && UserStatus->cur_chara == CHARA_RUBY) {
+        for (int i = 0; i < NowMainEffect->slot_count && i < 8; ++i) {
+            if (NowMainEffect->active[i] != 0 && NowMainEffect->user_id[i] == CHARA_RUBY) orbs.push_back(i);
+        }
+    }
+    SharedRuntime().QueueEvent("game.player.charge", {{"character", CharaIdName(UserStatus->cur_chara)}, {"level", level}, {"flash", false},
+                                                       {"released", true}, {"orb_ids", std::move(orbs)}, {"frame", SharedRuntime().Frame()}});
+}
 void ChroniclePlayerChargeFlash(int level) {
     if (!SharedRuntime().Running() || !UserStatus || UserStatus->cur_chara < 0 || UserStatus->cur_chara >= CharaCount()) return;
     SharedRuntime().QueueEvent("game.player.charge", {{"character", CharaIdName(UserStatus->cur_chara)}, {"level", level}, {"flash", true},
@@ -17667,7 +17731,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
                              "georama.atla_list", "georama.atla_collect", "georama.atla_spawn", "georama.satisfaction_get",
                              "locations.list", "locations.get", "locations.register",
                              "georama.request_set", "dungeons.list", "dungeons.get", "dungeons.register", "dungeons.set_layout", "dungeons.set_seed", "dungeons.set_opened_chests", "dungeons.chests_get", "dungeons.set_zones", "dungeons.zones_get", "dungeons.set_exits", "dungeons.warp", "dungeons.drop_gilda", "dungeons.enter_floor", "dungeons.set_arrival", "dungeons.set_exit_room", "dungeons.set_population", "dungeons.set_enemy_survival",
-                             "dungeons.floor_rules_get", "dungeons.floor_rules_set", "dungeons.floor_redirect", "dungeons.set_shortcuts", "dungeons.shortcuts_get", "dungeons.set_weapon_drops", "dungeons.chest_weapons_add", "dungeons.chest_weapons_clear", "dungeons.set_backrooms", "dungeons.set_story_exits", "dungeons.set_floor_select", "game.return_to_title", "dungeons.leave", "dungeons.deepest_floor_set", "dungeons.fountain_heal_set", "dungeons.bone_door_rule_set", "dungeons.funds_circle_multiplier_set", "effects.damage_number", "combat.orb_damage_set", "dungeons.chests_set", "dungeons.circles_set", "dungeons.circles_get", "dungeons.clown_rewards_set", "ui.message_box", "dungeons.set_quick_passage", "world.set_roads", "dungeons.play_event", "dungeons.set_npc_marks", "dungeons.set_npc_models", "dungeons.set_warden_room", "dungeons.set_character_blocks", "weapons.style_set", "weapons.style_clear", "effects.burst", "entities.tint", "entities.knockback", "dungeons.warden_room_get", "dungeons.warden_room_release", "dungeons.room_seal", "dungeons.room_release", "dungeons.zone_gate_open", "dungeons.set_rest_room", "dungeons.rest_room_get", "ui.choice_open", "ui.choice_close", "ui.map_open", "ui.map_close", "ui.sky_open", "ui.sky_close", "dungeons.map_snapshot", "dungeons.set_seen", "dungeons.set_waypoint", "ui.boss_card", "world.dungeon_npc_set", "world.dungeon_npc_clear", "world.ghost_get", "world.ghost_play", "ui.run_menu_set", "ui.run_menu_clear", "ui.run_menu_open", "ui.run_menu_close", "dungeons.loot_get", "dungeons.loot_override",
+                             "dungeons.floor_rules_get", "dungeons.floor_rules_set", "dungeons.floor_redirect", "dungeons.set_shortcuts", "dungeons.shortcuts_get", "dungeons.set_weapon_drops", "dungeons.chest_weapons_add", "dungeons.chest_weapons_clear", "dungeons.set_backrooms", "dungeons.set_story_exits", "dungeons.set_floor_select", "game.return_to_title", "dungeons.leave", "dungeons.limit_zone_set", "dungeons.limit_zone_get", "input.pad_get", "dungeons.deepest_floor_set", "dungeons.fountain_heal_set", "dungeons.bone_door_rule_set", "dungeons.funds_circle_multiplier_set", "effects.damage_number", "combat.orb_damage_set", "dungeons.chests_set", "dungeons.circles_set", "dungeons.circles_get", "dungeons.clown_rewards_set", "ui.message_box", "dungeons.set_quick_passage", "world.set_roads", "dungeons.play_event", "dungeons.set_npc_marks", "dungeons.set_npc_models", "dungeons.set_warden_room", "dungeons.set_character_blocks", "weapons.style_set", "weapons.style_clear", "effects.burst", "entities.tint", "entities.knockback", "dungeons.warden_room_get", "dungeons.warden_room_release", "dungeons.room_seal", "dungeons.room_release", "dungeons.zone_gate_open", "dungeons.set_rest_room", "dungeons.rest_room_get", "ui.choice_open", "ui.choice_close", "ui.map_open", "ui.map_close", "ui.sky_open", "ui.sky_close", "dungeons.map_snapshot", "dungeons.set_seen", "dungeons.set_waypoint", "ui.boss_card", "world.dungeon_npc_set", "world.dungeon_npc_clear", "world.ghost_get", "world.ghost_play", "ui.run_menu_set", "ui.run_menu_clear", "ui.run_menu_open", "ui.run_menu_close", "dungeons.loot_get", "dungeons.loot_override",
                              "dungeons.back_floor_get", "dungeons.back_floor_enter",
                              "world.register_dungeon",
                              "weapons.list", "weapons.get", "weapons.give", "weapons.register", "weapons.equip", "weapons.remove", "weapons.upgrade",

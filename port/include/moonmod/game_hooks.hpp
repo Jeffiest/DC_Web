@@ -233,6 +233,7 @@ void  ChronicleClownRewards(int *big, int *small);
 void  ChronicleClownAppeared(CDungeonMap *map);
 void  ChronicleLeftByEscape(const char *via);
 void  ChroniclePlayerChargeFlash(int level);
+void  ChroniclePlayerChargeRelease(int level); // the charge let go: released = true, orb_ids = the orbs it fired
 // ui.message_box: true while a mod's message is up (the game's own message hides meanwhile); its text; one frame drawn.
 bool  ChronicleMessageBoxUp();
 bool  ChronicleMessageBoxText(std::string &text);

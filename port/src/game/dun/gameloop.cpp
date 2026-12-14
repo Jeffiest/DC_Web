@@ -5310,6 +5310,7 @@ void BattleActionPlay_Ruby(CCharacter *chara, int aimed) {
                 if (now >= 216.0f && now < 216.4f) {
                     BattleActionShotRuby(chara, aimed, 2.2f, 0);
                     BattleActionShotRuby(chara, aimed, 2.2f, 1);
+                    moonmod::ChroniclePlayerChargeRelease(2); // MoonFactory: game.player.charge released
                     BtActStatus.frames_since_attack = 0;
                     SwordDmgCheck1(1.8f, 0);
                     SndSePlay(SE_CHARA_ACTION, -1, 0);
@@ -5319,6 +5320,7 @@ void BattleActionPlay_Ruby(CCharacter *chara, int aimed) {
                 if (now >= 216.0f && now < 216.3f) {
                     BattleActionShotRuby(chara, aimed, 2.2f, 0);
                     BattleActionShotRuby(chara, aimed, 2.2f, 1);
+                    moonmod::ChroniclePlayerChargeRelease(2); // MoonFactory: game.player.charge released
                     BtActStatus.frames_since_attack = 0;
                     SwordDmgCheck1(1.8f, 0);
                     SndSePlay(SE_CHARA_ACTION, -1, 0);
@@ -5333,6 +5335,7 @@ void BattleActionPlay_Ruby(CCharacter *chara, int aimed) {
 
             if (now >= 216.5f && now < 216.9f) {
                 BattleActionShotRuby(chara, aimed, 1.5f, 0);
+                moonmod::ChroniclePlayerChargeRelease(1); // MoonFactory: game.player.charge released
                 BtActStatus.frames_since_attack = 0;
                 SwordDmgCheck1(1.2f, 0);
                 SndSePlay(SE_CHARA_ACTION, -1, 0);
