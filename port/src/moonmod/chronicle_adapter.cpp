@@ -75,6 +75,7 @@
 #include "gamemode.hpp"
 #include "app/gameloop.hpp"
 #include "editloop.hpp"
+#include "npcharacter.hpp"
 #include "editmapscript.hpp"
 #include "editground.hpp"
 #include "editarea.hpp"
@@ -111,6 +112,8 @@ using namespace dc::game;
 using namespace dc::app;
 using namespace dc::localize;
 using namespace dc::save;
+
+namespace dialog = dc::dialog;
 
 namespace moonmod {
 
@@ -1417,6 +1420,7 @@ Json TownTalkerJson() {
     return nullptr; // Toan
 }
 
+bool AllyWalking();
 bool InTownScene() { return mode == GAME_MODE_EDIT && MapNo >= 0 && MapNo < DUNGEON_MAP_BASE; }
 
 struct TalkOverride {
@@ -1455,6 +1459,8 @@ struct TalkOption {
     std::vector<int> prompts;        // only talks whose menu (EdEventInfo.talk_select_prompt) is one of these; empty: all
     std::vector<int> except_prompts; // never these (-1: a plain greeting; 1-4: the shop and storage menus)
     bool only_while_toan = false;    // not while an ally walks
+    std::vector<std::string> menus;        // only these menu kinds: outside, interior, plain, shop, storage; empty: all
+    std::vector<std::string> except_menus; // never these
 };
 std::vector<TalkOption> g_talk_options;
 bool g_talk_option_provider_registered = false;
@@ -1582,7 +1588,7 @@ void RegisterTalkOptionProvider();
 
 ApiCallResult TalkOptionAdd(std::string_view mod_id, const Json &args) {
     if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
-        !OnlyFields(args[0], {"area", "label", "npcs", "except_npcs", "prompts", "except_prompts", "only_while_toan"})) {
+        !OnlyFields(args[0], {"area", "label", "npcs", "except_npcs", "prompts", "except_prompts", "only_while_toan", "menus", "except_menus"})) {
         return Invalid("characters.talk_option_add expects {area, label, npcs?, except_npcs?, prompts?, except_prompts?, only_while_toan?}");
     }
     const Json &request = args[0];
@@ -1599,6 +1605,17 @@ ApiCallResult TalkOptionAdd(std::string_view mod_id, const Json &args) {
                                         std::tuple{"prompts", &added.prompts, -1, 8}, std::tuple{"except_prompts", &added.except_prompts, -1, 8}}) {
         if (request.contains(key) && !ReadIntArray(request[key], low, high, *list)) {
             return Invalid(std::string(key) + " must be a list of up to 64 whole numbers");
+        }
+    }
+    for (auto [key, list] : {std::pair{"menus", &added.menus}, std::pair{"except_menus", &added.except_menus}}) {
+        if (!request.contains(key)) continue;
+        if (!request[key].is_array() || request[key].size() > 8) return Invalid(std::string(key) + " must be a list of menu kinds");
+        for (const Json &kind : request[key]) {
+            const std::string name = kind.is_string() ? kind.get<std::string>() : std::string();
+            if (name != "outside" && name != "interior" && name != "plain" && name != "shop" && name != "storage") {
+                return Invalid(std::string(key) + " names are outside, interior, plain, shop and storage");
+            }
+            list->push_back(name);
         }
     }
     if (request.contains("only_while_toan")) {
@@ -1633,6 +1650,12 @@ void RegisterTalkOptionProvider() {
             if (!option.prompts.empty() && !listed(option.prompts, prompt)) continue;
             if (listed(option.except_prompts, prompt)) continue;
             if (option.only_while_toan && AllyWalking()) continue;
+            // The menu kinds this talk is: where it is, and what its prompt is (-1 plain greeting, 1 and 4 shops, 2 storage).
+            std::vector<std::string> kinds = {EdInteriorFlag != 0 ? "interior" : "outside",
+                                              prompt == 1 || prompt == 4 ? "shop" : prompt == 2 ? "storage" : "plain"};
+            const auto is_kind = [&](const std::string &name) { return std::ranges::find(kinds, name) != kinds.end(); };
+            if (!option.menus.empty() && std::ranges::none_of(option.menus, is_kind)) continue;
+            if (std::ranges::any_of(option.except_menus, is_kind)) continue;
             dialog::ChoiceItem item;
             item.id = "moonmod." + option.owner + "." + option.label;
             item.fallback_label = option.label;
