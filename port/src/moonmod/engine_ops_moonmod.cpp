@@ -242,7 +242,8 @@ ApiCallResult ClearCaps(std::string_view owner, const Json &args) {
 struct Constants {
     std::optional<double> lamb_wolf_threshold;  // Lamb's Sword model change (retail 0.2 of its durability)
     std::optional<double> lamb_human_threshold; // Lamb's Sword stat boost (retail 0.2)
-    std::optional<double> funds_circle_multiplier;
+    std::optional<double> funds_circle_multiplier; // total multiplier (retail 2.2)
+    std::optional<double> trap_money_multiplier;   // the coefficient in gain = money * m + 10 (retail 1.2)
     std::optional<double> town_bgm_start_hour;
     std::optional<double> fishing_bite_radius;
     std::optional<double> xiao_fp_height;
@@ -266,6 +267,7 @@ ApiCallResult ConstantsJson() {
     put("lamb_wolf_threshold", &Constants::lamb_wolf_threshold);
     put("lamb_human_threshold", &Constants::lamb_human_threshold);
     put("funds_circle_multiplier", &Constants::funds_circle_multiplier);
+    put("trap_money_multiplier", &Constants::trap_money_multiplier);
     put("town_bgm_start_hour", &Constants::town_bgm_start_hour);
     put("fishing_bite_radius", &Constants::fishing_bite_radius);
     put("xiao_fp_height", &Constants::xiao_fp_height);
@@ -280,22 +282,21 @@ ApiCallResult SetConstants(std::string_view owner, const Json &args) {
         double                           minimum;
         double                           maximum;
     };
-    static constexpr std::array<Field, 6> fields = {{
+    static constexpr std::array<Field, 7> fields = {{
         {"lamb_wolf_threshold", &Constants::lamb_wolf_threshold, 0.0, 1.0},
         {"lamb_human_threshold", &Constants::lamb_human_threshold, 0.0, 1.0},
         {"funds_circle_multiplier", &Constants::funds_circle_multiplier, 1.0, 10.0},
+        {"trap_money_multiplier", &Constants::trap_money_multiplier, 0.0, 10.0},
         {"town_bgm_start_hour", &Constants::town_bgm_start_hour, 4.0, 23.0},
         {"fishing_bite_radius", &Constants::fishing_bite_radius, 0.1, 20.0},
         {"xiao_fp_height", &Constants::xiao_fp_height, 0.0, 40.0},
     }};
     Constants update;
+    Json      ignored = Json::array(); // unknown or not-yet-bound keys are skipped, not fatal
     for (auto entry = args[0].begin(); entry != args[0].end(); ++entry) {
         const std::string &key = entry.key();
-        if (key == "fog_gate_frames" || key == "fog_gate_step" || key == "ungaga_throw_rate") {
-            return Invalid(key + " is not bound yet: the game keeps it in a floor's loaded event data, not in code");
-        }
         const auto field = std::ranges::find_if(fields, [&key](const Field &candidate) { return key == candidate.name; });
-        if (field == fields.end()) return Invalid("unsupported constant: " + key);
+        if (field == fields.end()) { ignored.push_back(key); continue; } // includes fog_gate_frames/step, ungaga_throw_rate (not bound)
         double value = 0.0;
         if (!ReadNumber(args[0], key.c_str(), field->minimum, field->maximum, value)) {
             return Invalid(key + " must be a number from " + std::to_string(field->minimum) + " to " + std::to_string(field->maximum));
@@ -312,7 +313,9 @@ ApiCallResult SetConstants(std::string_view owner, const Json &args) {
     for (const Field &field : fields) { // merge: the fields given replace this mod's, the others stay
         if (update.*(field.member)) existing->second.*(field.member) = update.*(field.member);
     }
-    return ConstantsJson();
+    ApiCallResult result = ConstantsJson();
+    if (result.value.is_object()) result.value["ignored"] = std::move(ignored);
+    return result;
 }
 
 ApiCallResult ClearConstants(std::string_view owner, const Json &args) {
@@ -438,6 +441,7 @@ ApiCallResult GiveAttachment(const Json &args) {
     }
     if (request->contains("stats") == request->contains("bytes")) return Invalid("give stats or bytes");
     ATTACH_LIST record{};
+    bool        abs_ignored = false;
     if (const auto bytes = request->find("bytes"); bytes != request->end()) {
         if (!bytes->is_array() || bytes->size() != sizeof(ATTACH_LIST)) return Invalid("bytes must be a list of 32 integers from 0 to 255");
         std::array<unsigned char, sizeof(ATTACH_LIST)> raw{};
@@ -454,6 +458,22 @@ ApiCallResult GiveAttachment(const Json &args) {
         if (!stats.is_object()) return Invalid("stats must be an object");
         for (auto entry = stats.begin(); entry != stats.end(); ++entry) {
             const std::string &key = entry.key();
+            if (key == "slayers") { // list of up to 16 values; the record holds 10 (one per WEAPON_DATA entry), extras are dropped
+                if (!entry.value().is_array() || entry.value().size() > 16) return Invalid("slayers must be a list of up to 16 integers");
+                for (std::size_t i = 0; i < entry.value().size(); ++i) {
+                    const Json &v = entry.value()[i];
+                    if (!v.is_number_integer() || v.get<std::int64_t>() < -128 || v.get<std::int64_t>() > 127) {
+                        return Invalid("slayers values must be integers from -128 to 127");
+                    }
+                    if (i < 10) record.vs_monster[i] = static_cast<s8>(v.get<std::int64_t>());
+                }
+                continue;
+            }
+            if (key == "abs") { // the 32-byte record has no ABS field (it comes from the item table), so the value is accepted and ignored
+                if (!entry.value().is_number_integer()) return Invalid("abs must be an integer");
+                abs_ignored = true;
+                continue;
+            }
             if (!entry.value().is_number_integer()) return Invalid(key + " must be an integer");
             const std::int64_t value = entry.value().get<std::int64_t>();
             if (const auto stat = std::ranges::find(kAttachStatNames, key); stat != kAttachStatNames.end()) {
@@ -492,6 +512,7 @@ ApiCallResult GiveAttachment(const Json &args) {
         static_assert(sizeof(DNG_CONSUMABLE) == sizeof(ATTACH_LIST));
         std::memcpy(&status->consumable_items[slot], &record, sizeof(record)); // MoonFactory: items.attachment_give
         Json result = AttachmentJson(record, slot);
+        if (abs_ignored) result["ignored"] = Json::array({"abs"});
         result["given"] = true;
         return {ApiCallStatus::Ok, std::move(result), {}};
     }
@@ -703,6 +724,7 @@ float  ChronicleLambStatsThreshold(float retail) {
     return static_cast<float>(ConstantOf(&Constants::lamb_human_threshold).value_or(retail));
 }
 float ChronicleFundsCircleBonus(float retail) {
+    if (const auto trap = ConstantOf(&Constants::trap_money_multiplier)) return static_cast<float>(*trap);
     const auto multiplier = ConstantOf(&Constants::funds_circle_multiplier);
     return multiplier ? static_cast<float>(*multiplier - 1.0) : retail;
 }
@@ -736,10 +758,12 @@ namespace dc::game {
 
 // game.save.written / game.save.loaded (E24): called by the native memory-card code once the file work succeeded.
 void MoonModNoteSave(bool written, int file_no) {
-    moonmod::Json payload = {{"slot_id", nullptr}, {"slot_generation", nullptr}};
-    if (file_no >= 0) {
+    moonmod::Json payload = {{"slot_id", nullptr}, {"slot_generation", nullptr}, {"autosave", false}};
+    if (file_no == dc::save::kSaveSlotAutosave) {
+        payload = {{"slot_id", "auto"}, {"slot_generation", nullptr}, {"autosave", true}}; // the engine's floor/town autosave
+    } else if (file_no >= 0) {
         const std::uint64_t generation = dc::save::SaveSlotGeneration(file_no);
-        if (generation != 0) payload = {{"slot_id", file_no + 1}, {"slot_generation", generation}};
+        if (generation != 0) payload = {{"slot_id", file_no + 1}, {"slot_generation", generation}, {"autosave", false}};
     }
     moonmod::SharedRuntime().QueueEvent(written ? "game.save.written" : "game.save.loaded", payload);
 }

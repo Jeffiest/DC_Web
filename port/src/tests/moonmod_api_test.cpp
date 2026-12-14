@@ -2384,3 +2384,61 @@ TEST(MoonModApi, ChronicleSupportsAnswersTrueForTheSaveEvents) {
         EXPECT_EQ(event->games, "chronicle");
     }
 }
+
+// One-owner claims: the mod later in load order wins; releasing hands the claim back to the earlier mod, else retail.
+TEST(MoonModApi, ChronicleNativeClaimsLaterModInLoadOrderWins) {
+    using moonmod::ApiCallStatus;
+    using moonmod::Json;
+    moonmod::ResetChronicleItemsForTests();
+    moonmod::ResetChronicleWeaponsForTests();
+    moonmod::RuntimeConfig config;
+    config.game_id = "chronicle";
+    moonmod::ConfigureChronicleApi(config);
+    auto call = [&](const char *path, std::string_view owner, const Json &args) {
+        return config.api_handler(owner, *moonmod::FindApiOperation(path), args);
+    };
+    moonmod::SetChronicleModLoadOrderForTests({"first", "second"});
+
+    // Prices.
+    const int retail_buy = static_cast<std::uint16_t>(PriceList[0].buy_price);
+    ASSERT_EQ(call("shops.set_price", "first", Json::array({Json{{"item_id", 81}, {"buy_price", 111}}})).status, ApiCallStatus::Ok);
+    ASSERT_EQ(call("shops.set_price", "second", Json::array({Json{{"item_id", 81}, {"buy_price", 222}}})).status, ApiCallStatus::Ok); // take-over
+    EXPECT_EQ(static_cast<std::uint16_t>(PriceList[0].buy_price), 222);
+    const auto refused = call("shops.set_price", "first", Json::array({Json{{"item_id", 81}, {"buy_price", 333}}}));
+    EXPECT_EQ(refused.status, ApiCallStatus::Failed);
+    EXPECT_NE(refused.message.find("second"), std::string::npos); // names the holder
+    EXPECT_EQ(static_cast<std::uint16_t>(PriceList[0].buy_price), 222);
+    config.api_owner_unloaded("second");
+    EXPECT_EQ(static_cast<std::uint16_t>(PriceList[0].buy_price), 111); // the earlier mod's value comes back
+    config.api_owner_unloaded("first");
+    EXPECT_EQ(static_cast<std::uint16_t>(PriceList[0].buy_price), retail_buy);
+
+    // Shop lists.
+    const s16 retail_first = GetItemShopList(1)[0];
+    ASSERT_EQ(call("shops.set_items", "first", Json::array({Json{{"shop_no", 1}, {"items", Json::array({81})}}})).status, ApiCallStatus::Ok);
+    ASSERT_EQ(call("shops.set_items", "second", Json::array({Json{{"shop_no", 1}, {"items", Json::array({82})}}})).status, ApiCallStatus::Ok);
+    EXPECT_EQ(GetItemShopList(1)[0], 82);
+    EXPECT_EQ(call("shops.set_items", "first", Json::array({Json{{"shop_no", 1}, {"items", Json::array({83})}}})).status, ApiCallStatus::Failed);
+    EXPECT_EQ(GetItemShopList(1)[0], 82);
+    config.api_owner_unloaded("second");
+    EXPECT_EQ(GetItemShopList(1)[0], 81);
+    config.api_owner_unloaded("first");
+    EXPECT_EQ(GetItemShopList(1)[0], retail_first);
+
+    // Weapon definitions.
+    const int dagger = ITEM_WEAPON_DAGGER;
+    const int retail_attack = GetWeaponData(dagger)->attack;
+    ASSERT_EQ(call("weapons.definition_set", "first", Json::array({Json{{"id", dagger}, {"attack", 41}}})).status, ApiCallStatus::Ok);
+    ASSERT_EQ(call("weapons.definition_set", "second", Json::array({Json{{"id", dagger}, {"attack", 52}}})).status, ApiCallStatus::Ok);
+    EXPECT_EQ(GetWeaponData(dagger)->attack, 52);
+    EXPECT_EQ(call("weapons.definition_set", "first", Json::array({Json{{"id", dagger}, {"attack", 63}}})).status, ApiCallStatus::Failed);
+    EXPECT_EQ(GetWeaponData(dagger)->attack, 52);
+    config.api_owner_unloaded("first"); // a lower layer goes: the live definition stays
+    EXPECT_EQ(GetWeaponData(dagger)->attack, 52);
+    config.api_owner_unloaded("second");
+    EXPECT_EQ(GetWeaponData(dagger)->attack, retail_attack);
+
+    moonmod::SetChronicleModLoadOrderForTests({});
+    moonmod::ResetChronicleItemsForTests();
+    moonmod::ResetChronicleWeaponsForTests();
+}

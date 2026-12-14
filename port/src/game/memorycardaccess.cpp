@@ -634,6 +634,7 @@ bool SaveSlotWriteAutosave() {
     CharmSlotsSave(SaveSlotDirectory(kSaveSlotAutosave));
     GearSave(SaveSlotDirectory(kSaveSlotAutosave));
     moonmod::coop::AccountsSave(SaveSlotDirectory(kSaveSlotAutosave));
+    MoonModNoteSave(true, kSaveSlotAutosave); // MoonFactory: game.save.written (autosave)
     return true;
 }
 

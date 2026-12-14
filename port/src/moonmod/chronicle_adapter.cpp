@@ -715,6 +715,73 @@ struct ChronicleShopAddition {
 std::map<int, std::vector<ChronicleShopAddition>> g_shop_additions;
 std::map<int, ITEM_MONEY_ENTRY> g_original_shop_prices;
 std::map<int, std::string> g_shop_price_owners;
+
+// One-owner claims (native shop lists, item prices, weapon definitions): the mod later in load order wins. Each claimed
+// thing keeps one layer per mod that set it, ordered by load order; the last layer is live. Releasing a layer puts the
+// next one back, or retail when none is left.
+template <typename V>
+struct ClaimLayer {
+    std::string owner;
+    V           value;
+};
+std::vector<std::string> g_test_load_order;
+bool                     g_test_load_order_set = false;
+std::map<std::string, int, std::less<>> g_unlisted_rank;
+int                      g_next_unlisted_rank = 0;
+
+int ModLoadRank(std::string_view owner) {
+    const std::vector<std::string> order = g_test_load_order_set ? g_test_load_order : SharedRuntime().LoadedModOrder();
+    if (const auto found = std::ranges::find(order, owner); found != order.end()) return static_cast<int>(found - order.begin());
+    // Not in the load order (a test, or a mod that is not running): after every listed mod, in the order first seen.
+    auto [position, inserted] = g_unlisted_rank.try_emplace(std::string(owner), g_next_unlisted_rank);
+    if (inserted) ++g_next_unlisted_rank;
+    return 1000000 + position->second;
+}
+
+// Takes `owner`'s layer for `key`, or refuses when a mod later in load order holds it (`holder` then names it).
+// A later mod's take-over logs one info line naming both mods. A new layer starts as `initial`.
+template <typename V>
+ClaimLayer<V> *ClaimLayerFor(std::map<int, std::vector<ClaimLayer<V>>> &layers, int key, std::string_view owner,
+                             const V &initial, std::string_view what, std::string &holder) {
+    std::vector<ClaimLayer<V>> &stack = layers[key];
+    if (!stack.empty() && stack.back().owner != owner && ModLoadRank(stack.back().owner) > ModLoadRank(owner)) {
+        holder = stack.back().owner;
+        return nullptr;
+    }
+    auto mine = std::ranges::find(stack, owner, &ClaimLayer<V>::owner);
+    if (mine == stack.end()) {
+        if (!stack.empty()) {
+            std::fprintf(stderr, "MoonMod: mod '%.*s' takes over %.*s from earlier mod '%s' (the later mod in load order wins)\n",
+                         static_cast<int>(owner.size()), owner.data(), static_cast<int>(what.size()), what.data(),
+                         stack.back().owner.c_str());
+        }
+        stack.push_back({std::string(owner), initial});
+        return &stack.back();
+    }
+    if (mine != stack.end() - 1) std::rotate(mine, mine + 1, stack.end()); // keep the load-order sort
+    return &stack.back();
+}
+
+// Drops `owner`'s layer for every key; returns the keys whose live value must change with the new top (or retail).
+template <typename V>
+std::vector<int> ReleaseLayers(std::map<int, std::vector<ClaimLayer<V>>> &layers, std::string_view owner,
+                               std::vector<std::pair<int, const V *>> &now_live) {
+    std::vector<int> changed;
+    for (auto it = layers.begin(); it != layers.end();) {
+        auto &stack = it->second;
+        const bool was_top = !stack.empty() && stack.back().owner == owner;
+        std::erase_if(stack, [owner](const ClaimLayer<V> &layer) { return layer.owner == owner; });
+        if (was_top) {
+            changed.push_back(it->first);
+            if (!stack.empty()) now_live.push_back({it->first, &stack.back().value});
+        }
+        it = stack.empty() ? layers.erase(it) : std::next(it);
+    }
+    return changed;
+}
+std::map<int, std::vector<ClaimLayer<std::array<s16, 20>>>> g_shop_list_layers;
+std::map<int, std::vector<ClaimLayer<ITEM_MONEY_ENTRY>>>    g_shop_price_layers;
+std::map<int, std::vector<ClaimLayer<WEAPON_DATA>>>         g_weapon_definition_layers;
 std::map<int, ChronicleMonsterDropBackup> g_original_monster_drops;
 std::map<std::string, ModCharacter, std::less<>> g_mod_characters;
 std::map<std::string, ModModel, std::less<>> g_mod_models;
@@ -1616,7 +1683,8 @@ ApiCallResult GetPlayer(const Json &args) {
         const auto &weapon = status->chara_weapons[character_id][equipped];
         if (weapon.item_no >= ITEM_WEAPON_START) result["weapon"] = {{"id", "chronicle:weapon:" + std::to_string(weapon.item_no)},
             {"item_no", weapon.item_no}, {"slot", equipped}, {"attack", weapon.attack}, {"endurance", weapon.endurance},
-            {"speed", weapon.speed}, {"durability", weapon.durability_f}, {"durability_max", weapon.durability}};
+            {"speed", weapon.speed}, {"durability", weapon.durability_f}, {"durability_max", weapon.durability},
+            {"best_elem", static_cast<int>(weapon.best_elem)}, {"active_element", static_cast<int>(weapon.best_elem)}};
     }
     if (IsActiveDungeonStatus(status)) {
         float position[4]{};
@@ -5439,6 +5507,7 @@ ApiCallResult QueryEntities(const Json &args) {
                             {"type", "monster"},
                             {"slot", slot},
                             {"revealed", monster.revealed != 0},
+                            {"player_distance", monster.player_distance},
                             {"definition", { {"kind", monster.kind}, {"family", monster.attachment_kind},
                                                {"name_id", monster.name_no}, {"drop_item", monster.drop_item} }},
                             {"health", { {"current", monster.hp}, {"maximum", monster.max_hp} }},
@@ -7040,6 +7109,8 @@ Json WeaponDefinitionJson(int item_no, const COM_ITEM_INFO &common, const WEAPON
                                                              static_cast<unsigned char>(owned.vs_monster[7]),
                                                              static_cast<unsigned char>(owned.vs_monster[8]),
                                                              static_cast<unsigned char>(owned.vs_monster[9])})},
+                                 {"best_elem", static_cast<int>(owned.best_elem)},
+                                 {"active_element", static_cast<int>(owned.best_elem)}, // the element in use; -1 = none
                                  {"flags", static_cast<std::uint16_t>(owned.flags)},
                                  {"experience", owned.experience},
                                  {"synthesis_count", owned.synthesis_count}});
@@ -12433,11 +12504,34 @@ ApiCallResult SetWeaponStats(const Json &args) {
 
 void RestoreWeaponDefinitionsByOwner(std::string_view owner = {}) {
     for (auto it = g_weapon_definition_overrides.begin(); it != g_weapon_definition_overrides.end();) {
-        if (!owner.empty() && it->second.owner != owner) {
+        const bool holds = !owner.empty() && g_weapon_definition_layers.contains(it->first) &&
+            std::ranges::any_of(g_weapon_definition_layers[it->first], [owner](const auto &layer) { return layer.owner == owner; });
+        if (!owner.empty() && !holds) {
             ++it;
             continue;
         }
-        if (WEAPON_DATA *weapon = GetWeaponData(it->first); weapon != nullptr) *weapon = it->second.original;
+        const int item_no = it->first;
+        WEAPON_DATA *weapon = GetWeaponData(item_no);
+        std::vector<std::pair<int, const WEAPON_DATA *>> live;
+        if (owner.empty()) {
+            g_weapon_definition_layers.erase(item_no);
+        } else {
+            auto layers = g_weapon_definition_layers.find(item_no);
+            if (layers != g_weapon_definition_layers.end()) {
+                std::map<int, std::vector<ClaimLayer<WEAPON_DATA>>> one;
+                one[item_no] = std::move(layers->second);
+                g_weapon_definition_layers.erase(layers);
+                ReleaseLayers(one, owner, live);
+                if (!one.empty()) g_weapon_definition_layers[item_no] = std::move(one[item_no]);
+            }
+        }
+        if (const auto next = g_weapon_definition_layers.find(item_no); next != g_weapon_definition_layers.end()) {
+            if (weapon != nullptr) *weapon = next->second.back().value; // an earlier mod's definition comes back
+            it->second.owner = next->second.back().owner;
+            ++it;
+            continue;
+        }
+        if (weapon != nullptr) *weapon = it->second.original;
         it = g_weapon_definition_overrides.erase(it);
     }
 }
@@ -12468,8 +12562,10 @@ ApiCallResult SetWeaponDefinition(std::string_view owner, const Json &args) {
     if (selector.size() < 2) return Invalid("at least one native weapon definition field must be supplied");
 
     auto existing = g_weapon_definition_overrides.find(item_no);
-    if (existing != g_weapon_definition_overrides.end() && existing->second.owner != owner) {
-        return Failed("this native weapon definition is already overridden by another mod");
+    if (existing != g_weapon_definition_overrides.end() && existing->second.owner != owner &&
+        ModLoadRank(existing->second.owner) > ModLoadRank(owner)) {
+        return Failed("this native weapon definition is overridden by mod '" + existing->second.owner +
+                      "', which loads later and wins");
     }
     WEAPON_DATA next = *weapon;
     const std::array<std::pair<const char *, s16 *>, 11> scalar_fields = {{
@@ -12526,6 +12622,12 @@ ApiCallResult SetWeaponDefinition(std::string_view owner, const Json &args) {
     if (existing == g_weapon_definition_overrides.end()) {
         existing = g_weapon_definition_overrides.emplace(item_no, ChronicleWeaponDefinitionOverride{std::string(owner), *weapon}).first;
     }
+    std::string holder;
+    ClaimLayer<WEAPON_DATA> *layer = ClaimLayerFor(g_weapon_definition_layers, item_no, owner, next,
+                                                    "native weapon definition " + std::to_string(item_no), holder);
+    if (layer == nullptr) return Failed("this native weapon definition is overridden by mod '" + holder + "', which loads later and wins");
+    layer->value = next;
+    existing->second.owner = std::string(owner);
     *weapon = next;
     return {ApiCallStatus::Ok, { {"item_no", item_no}, {"changed", true}, {"owner", std::string(owner)} }, {}};
 }
@@ -12831,11 +12933,36 @@ void EnsureChronicleShopBackup(int shop_no) {
 
 bool ClaimChronicleShopList(int shop_no, std::string_view owner) {
     const auto found = g_shop_list_owners.find(shop_no);
-    if (found != g_shop_list_owners.end() && found->second != owner) return false;
+    if (found != g_shop_list_owners.end() && found->second != owner && ModLoadRank(found->second) > ModLoadRank(owner)) {
+        return false; // a mod later in load order holds it
+    }
     EnsureChronicleShopBackup(shop_no);
     if (!g_original_shop_lists.contains(shop_no)) return false;
+    std::array<s16, 20> current{};
+    if (const s16 *list = GetItemShopList(shop_no); list != nullptr) std::copy(list, list + 20, current.begin());
+    std::string holder;
+    if (ClaimLayerFor(g_shop_list_layers, shop_no, owner, current, "native shop list " + std::to_string(shop_no), holder) == nullptr) {
+        return false;
+    }
     g_shop_list_owners[shop_no] = std::string(owner);
     return true;
+}
+
+std::string ShopListRefusal(int shop_no) {
+    const auto holder = g_shop_list_owners.find(shop_no);
+    return "this native shop list is held by mod '" + (holder == g_shop_list_owners.end() ? std::string("?") : holder->second) +
+           "', which loads later and wins";
+}
+
+// Remembers what `owner` made of a shop's list (the list it set, or the live list after a removal).
+void StoreShopListLayer(int shop_no, std::string_view owner, const std::array<s16, 20> *set = nullptr) {
+    const auto stack = g_shop_list_layers.find(shop_no);
+    if (stack == g_shop_list_layers.end() || stack->second.empty() || stack->second.back().owner != owner) return;
+    if (set != nullptr) {
+        stack->second.back().value = *set;
+    } else if (const s16 *list = GetItemShopList(shop_no); list != nullptr) {
+        std::copy(list, list + 20, stack->second.back().value.begin());
+    }
 }
 
 // Puts the goods mods added that a shop's list lacks at its end, while there is room.
@@ -12899,12 +13026,34 @@ void RestoreShopOverridesByOwner(std::string_view owner) {
         }
     }
     for (auto it = g_shop_list_owners.begin(); it != g_shop_list_owners.end();) {
-        if (it->second != owner) { ++it; continue; }
         const int shop_no = it->first;
+        const auto stack = g_shop_list_layers.find(shop_no);
+        const bool holds = stack != g_shop_list_layers.end() &&
+            std::ranges::any_of(stack->second, [owner](const auto &layer) { return layer.owner == owner; });
+        if (!holds && it->second != owner) { ++it; continue; }
+        std::vector<std::pair<int, const std::array<s16, 20> *>> live;
+        ReleaseLayers(g_shop_list_layers, owner, live);
+        if (!live.empty() && live.front().first == shop_no) { // an earlier mod's list comes back
+            if (s16 *list = GetItemShopList(shop_no); list != nullptr) std::copy(live.front().second->begin(), live.front().second->end(), list);
+            it->second = g_shop_list_layers[shop_no].back().owner;
+            AppendShopAdditions(shop_no);
+            ++it;
+            continue;
+        }
+        if (it->second != owner) { ++it; continue; } // a layer below the live one went; the live list stays
         RestoreShopListFromBackup(shop_no);
         it = g_shop_list_owners.erase(it);
         AppendShopAdditions(shop_no);
         DropShopBackupIfUnused(shop_no);
+    }
+    {
+        std::vector<std::pair<int, const ITEM_MONEY_ENTRY *>> live;
+        const std::vector<int> changed = ReleaseLayers(g_shop_price_layers, owner, live);
+        for (const auto &[price_idx, value] : live) { // an earlier mod's price comes back
+            if (price_idx >= 0 && price_idx < static_cast<int>(std::size(PriceList))) PriceList[price_idx] = *value;
+            g_shop_price_owners[price_idx] = g_shop_price_layers[price_idx].back().owner;
+        }
+        (void)changed;
     }
     for (auto it = g_shop_price_owners.begin(); it != g_shop_price_owners.end();) {
         if (it->second != owner) { ++it; continue; }
@@ -13054,11 +13203,12 @@ ApiCallResult RemoveShopItem(std::string_view owner, const Json &args) {
                  {"item_no", item_no}, {"removed", true}, {"changed", true}},
                 {}};
     }
-    if (!ClaimChronicleShopList(shop_no, owner)) return Failed("this native shop list is already owned by another mod");
+    if (!ClaimChronicleShopList(shop_no, owner)) return Failed(ShopListRefusal(shop_no));
     for (int index = found_slot; index < 19; ++index) {
         list[index] = list[index + 1];
     }
     list[19] = -1;
+    StoreShopListLayer(shop_no, owner);
     return {ApiCallStatus::Ok,
             {{"id", "chronicle:shop:" + std::to_string(shop_no)}, {"shop_no", shop_no},
              {"item_no", item_no}, {"removed", true}, {"changed", true}},
@@ -13085,8 +13235,9 @@ ApiCallResult SetShopItems(std::string_view owner, const Json &args) {
     s16 *list = GetItemShopList(shop_no);
     if (list == nullptr) return Failed("native shop goods list is unavailable");
     const bool changed = !std::equal(next.begin(), next.end(), list);
-    if (!ClaimChronicleShopList(shop_no, owner)) return Failed("this native shop list is already owned by another mod");
+    if (!ClaimChronicleShopList(shop_no, owner)) return Failed(ShopListRefusal(shop_no));
     std::copy(next.begin(), next.end(), list);
+    StoreShopListLayer(shop_no, owner, &next);
     AppendShopAdditions(shop_no);
     return {ApiCallStatus::Ok,
             {{"id", "chronicle:shop:" + std::to_string(shop_no)}, {"shop_no", shop_no},
@@ -13106,8 +13257,9 @@ ApiCallResult SetShopPrice(std::string_view owner, const Json &args) {
     const int price_idx = item_no - ITEM_ATTACH_START;
     if (price_idx < 0 || price_idx >= static_cast<int>(std::size(PriceList))) return Invalid("item_id is outside Chronicle's price list");
     const auto price_owner = g_shop_price_owners.find(price_idx);
-    if (price_owner != g_shop_price_owners.end() && price_owner->second != owner) {
-        return Failed("this native item price is already owned by another mod");
+    if (price_owner != g_shop_price_owners.end() && price_owner->second != owner &&
+        ModLoadRank(price_owner->second) > ModLoadRank(owner)) {
+        return Failed("this native item price is set by mod '" + price_owner->second + "', which loads later and wins");
     }
     int buy_price = static_cast<std::uint16_t>(PriceList[price_idx].buy_price);
     int sell_price = static_cast<std::uint16_t>(PriceList[price_idx].sell_price);
@@ -13120,9 +13272,14 @@ ApiCallResult SetShopPrice(std::string_view owner, const Json &args) {
     if (!g_original_shop_prices.contains(price_idx)) {
         g_original_shop_prices.emplace(price_idx, PriceList[price_idx]);
     }
+    std::string holder;
+    ClaimLayer<ITEM_MONEY_ENTRY> *layer = ClaimLayerFor(g_shop_price_layers, price_idx, owner, PriceList[price_idx],
+                                                         "the price of item " + std::to_string(item_no), holder);
+    if (layer == nullptr) return Failed("this native item price is set by mod '" + holder + "', which loads later and wins");
     g_shop_price_owners[price_idx] = std::string(owner);
     PriceList[price_idx].buy_price = static_cast<s16>(buy_price);
     PriceList[price_idx].sell_price = static_cast<s16>(sell_price);
+    layer->value = PriceList[price_idx];
     return {ApiCallStatus::Ok,
             {{"item_no", item_no}, {"buy_price", buy_price}, {"sell_price", sell_price}, {"changed", true}},
             {}};
@@ -15214,6 +15371,11 @@ void ClearChroniclePlayerTuning(std::string_view owner) {
 
 // The town first-person camera's height: Xiao's is a mod's constant (game.constants_set xiao_fp_height).
 float ChronicleTownEyeHeight(float retail) { return g_town_character == CHARA_XIAO ? ChronicleXiaoFpHeight(retail) : retail; }
+
+void SetChronicleModLoadOrderForTests(std::vector<std::string> order) {
+    g_test_load_order_set = !order.empty();
+    g_test_load_order = std::move(order);
+}
 
 void ResetChroniclePlayerTuningForTests() {
     g_player_tuning_requests.clear();
@@ -17435,6 +17597,9 @@ void ResetChronicleItemsForTests() {
     }
     g_original_shop_lists.clear();
     g_shop_list_owners.clear();
+    g_shop_list_layers.clear();
+    g_shop_price_layers.clear();
+    g_weapon_definition_layers.clear();
     g_shop_additions.clear();
     for (const auto &[price_idx, entry] : g_original_shop_prices) {
         if (price_idx >= 0 && price_idx < static_cast<int>(std::size(PriceList))) PriceList[price_idx] = entry;
