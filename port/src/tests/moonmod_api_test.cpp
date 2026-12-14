@@ -2345,7 +2345,13 @@ TEST(MoonModApi, ChronicleEngineOpsValidateSetAndReleaseOnUnload) {
     EXPECT_FLOAT_EQ(moonmod::ChronicleGourdThirstLimit(90.0f), 90.0f);
 
     // E6/E14: merge per mod, located constants only.
-    EXPECT_EQ(call("game.constants_set", "a", Json::array({Json{{"fog_gate_frames", 50}}})).status, ApiCallStatus::InvalidArgument);
+    {
+        const auto skipped = call("game.constants_set", "a", Json::array({Json{{"fog_gate_frames", 50}, {"lamb_wolf_threshold", 0.3}}}));
+        ASSERT_EQ(skipped.status, ApiCallStatus::Ok); // an unbound key is skipped, the rest applies
+        EXPECT_EQ(skipped.value["ignored"], Json::array({"fog_gate_frames"}));
+        EXPECT_DOUBLE_EQ(skipped.value["lamb_wolf_threshold"].get<double>(), 0.3);
+        call("game.constants_clear", "a", Json::array());
+    }
     EXPECT_EQ(call("game.constants_set", "a", Json::array({Json{{"lamb_wolf_threshold", 1.5}}})).status, ApiCallStatus::InvalidArgument);
     ASSERT_EQ(call("game.constants_set", "a", Json::array({Json{{"lamb_wolf_threshold", 0.5}, {"funds_circle_multiplier", 1.5}}})).status,
               ApiCallStatus::Ok);
