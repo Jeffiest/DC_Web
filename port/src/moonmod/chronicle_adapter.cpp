@@ -8369,6 +8369,7 @@ ApiCallResult RemoveItems(const Json &args) {
     }
     const Json &query = args[0];
     int item_no = 0;
+    int named_quick_slot = 0; // 1-3 when the call names a quick slot: that slot itself is decremented
     // MoonFactory: {selected = true} takes from the selected quick slot (items.quick_slots `selected`)
     if (query.contains("quick_slot") || (query.contains("selected") && query["selected"].is_boolean() && query["selected"].get<bool>())) {
         CDngStatusData *quick = CurrentStatus();
@@ -8378,6 +8379,7 @@ ApiCallResult RemoveItems(const Json &args) {
         if (quick_slot < 1 || quick_slot > 3) return Failed("no quick slot is selected");
         item_no = quick->item_pack.quick_item_slot[quick_slot - 1];
         if (quick->item_pack.quick_item_qty[quick_slot - 1] <= 0) return Failed("that quick slot is empty");
+        named_quick_slot = quick_slot;
     } else if (!ReadItemNumber(query, item_no)) {
         return Invalid("expected a Chronicle item number or stable item id, or {quick_slot = 1-3} (or {selected = true}: the selected slot)");
     }
@@ -8399,6 +8401,19 @@ ApiCallResult RemoveItems(const Json &args) {
     const int capacity = status->item_pack.num;
     if (capacity < 0 || capacity > 103) return Failed("the saved item-pack capacity is out of range");
 
+    if (named_quick_slot != 0) { // takes from that slot only, never from the bag or another slot
+        auto &quantity = status->item_pack.quick_item_qty[named_quick_slot - 1];
+        const int taken = std::min<int>(requested, quantity);
+        quantity = static_cast<std::remove_reference_t<decltype(quantity)>>(quantity - taken);
+        if (quantity <= 0) {
+            quantity = 0;
+            status->item_pack.quick_item_slot[named_quick_slot - 1] = -1;
+        }
+        return {ApiCallStatus::Ok,
+                {{"id", ItemStableId(item_no)}, {"requested", requested}, {"removed", taken},
+                 {"remaining", GetNowItemNum(static_cast<short>(item_no), &status->item_pack)}},
+                {}};
+    }
     const int before = GetNowItemNum(static_cast<short>(item_no), &status->item_pack);
     int removed = 0;
     while (removed < requested && GetNowItemNum(static_cast<short>(item_no), &status->item_pack) > 0) {
