@@ -16,6 +16,7 @@
 
 #include "chara_extras_save.hpp"
 #include "moonmod/coop_save.hpp"
+#include "moonmod/game_hooks.hpp"
 #include "moonmod/title_modes.hpp"
 #include "charm_slots.hpp"
 #include "gear.hpp"
@@ -496,7 +497,9 @@ int CMemoryCardAccess::SaveToMc(int file_no) {
         if (state.next_slot_generation == 0 || state.next_slot_generation == std::numeric_limits<std::uint64_t>::max()) return -1;
         state.slot_generations[file_no] = state.next_slot_generation++;
     }
-    return SaveStateWrite(SaveStatePath(), state) ? 1 : -1;
+    if (!SaveStateWrite(SaveStatePath(), state)) return -1;
+    MoonModNoteSave(true, file_no); // MoonFactory: game.save.written
+    return 1;
 }
 
 int CMemoryCardAccess::LoadFromMc(int file_no) {
@@ -525,6 +528,7 @@ int CMemoryCardAccess::LoadFromMc(int file_no) {
     // The save screen keeps starting at the last numbered save.
     if (file_no == kSaveSlotAutosave) {
         ConfigWord(kConfigLastFile) = state.last_save - 1;
+        MoonModNoteSave(false, file_no); // MoonFactory: game.save.loaded (autosave)
         return 1;
     }
 
@@ -534,6 +538,7 @@ int CMemoryCardAccess::LoadFromMc(int file_no) {
     if (!SaveStateWrite(SaveStatePath(), state)) {
         std::println(stderr, "save state: could not remember loaded save {}", file_no + 1);
     }
+    MoonModNoteSave(false, file_no); // MoonFactory: game.save.loaded
     return 1;
 }
 
@@ -629,6 +634,7 @@ bool SaveSlotWriteAutosave() {
     CharmSlotsSave(SaveSlotDirectory(kSaveSlotAutosave));
     GearSave(SaveSlotDirectory(kSaveSlotAutosave));
     moonmod::coop::AccountsSave(SaveSlotDirectory(kSaveSlotAutosave));
+    MoonModNoteSave(true, kSaveSlotAutosave); // MoonFactory: game.save.written (autosave)
     return true;
 }
 

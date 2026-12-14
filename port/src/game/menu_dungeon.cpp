@@ -1,5 +1,7 @@
 #include "menu_dungeon.hpp"
 
+#include "moonmod/game_hooks.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -30,6 +32,8 @@
 #include "editatra.hpp"
 #include "gamepad.hpp"
 #include "itemdata.hpp"
+#include "gamemode.hpp"
+#include "main.hpp"
 #include "mainitemmodel.hpp"
 #include "mainselect.hpp"
 #include "mds.hpp"
@@ -205,6 +209,11 @@ void SetWeaponAttachStatus(WEAPON_HAVE *result) {
     const int chara = dng_status->cur_chara;
     const int slot = dng_status->equipped_weapon_slot[chara];
     WeaponAllValueSet(&dng_status->chara_weapons[chara][slot], result, 0);
+
+    // MoonFactory: player.weapon_runtime_set holds the live weapon's attack at a mod's value.
+    if (result == NowWeaponHave) {
+        result->attack = static_cast<s16>(moonmod::ChronicleWeaponRuntimeAttack(chara, slot, result->item_no, result->attack));
+    }
 }
 
 void WeaponAllValueSet(WEAPON_HAVE *weapon, WEAPON_HAVE *result, int full) {
@@ -1725,6 +1734,21 @@ void PickerDraw() {
     setbilinear(1);
 }
 
+// The live weapon after its element changed: its stats and trail colour, and Ruby's orb effect (dngwep, menuweaponeff).
+void RefreshWeaponElementVisuals() {
+    SetWeaponAttachStatus(NowWeaponHave);
+    SetWeaponColor();
+    int chara = UserStatus->cur_chara;
+
+    if (chara == CHARA_RUBY) {
+        BT_SHOT_EFFECT *effect = Get_Main_EffectPtr(chara, NowWeaponHave->best_elem);
+        std::string     path = std::string("dun/mainchara/wep_eff/") + reinterpret_cast<const char *>(effect) + ".chr";
+        LoadFile(path.data(), read_buffer, nullptr);
+        wait_now_loading_vsync();
+        MainChara_Effect(effect, read_buffer, 0);
+    }
+}
+
 // What the character menu does on its way out, then the element applied to the live weapon.
 void ClosePicker() {
     MenuTextureReload(CharaChangeTexBlock);
@@ -1747,20 +1771,51 @@ void ClosePicker() {
         return;
     }
 
-    SetWeaponAttachStatus(NowWeaponHave);
-    SetWeaponColor();
-    int chara = UserStatus->cur_chara;
-
-    if (chara == CHARA_RUBY) {
-        BT_SHOT_EFFECT *effect = Get_Main_EffectPtr(chara, NowWeaponHave->best_elem);
-        std::string     path = std::string("dun/mainchara/wep_eff/") + reinterpret_cast<const char *>(effect) + ".chr";
-        LoadFile(path.data(), read_buffer, nullptr);
-        wait_now_loading_vsync();
-        MainChara_Effect(effect, read_buffer, 0);
-    }
+    RefreshWeaponElementVisuals();
 }
 
 } // namespace
+
+// MoonFactory: weapons.element_set. Puts the equipped weapon's active element where the picker above would, and
+// refreshes what the picker refreshes. Returns nullptr when done, else why not.
+const char *SetActiveWeaponElement(int element) {
+    if (mode != GAME_MODE_DUNGEON || UserStatus == nullptr || NowWeaponHave == nullptr) {
+        return "weapons.element_set needs an active dungeon";
+    }
+
+    if (g_picker.requested) {
+        return "the element picker is open";
+    }
+
+    WEAPON_HAVE *weapon = EquippedWeapon();
+
+    if (weapon == nullptr) {
+        return "no weapon is equipped";
+    }
+
+    if (element < 0 || element > WEAPON_ELEMENT_NONE) {
+        return "unknown element";
+    }
+
+    if (element == WEAPON_ELEMENT_NONE) {
+        std::array<s8, 6> choices{};
+        const int         count = ElementChoices(std::span<s8>(choices));
+        const bool        has_stone = count > 0 && choices[0] != WEAPON_ELEMENT_NONE;
+
+        if (has_stone && !MayGoWithoutElement(weapon->item_no)) {
+            return "this weapon cannot go without an element";
+        }
+    } else if (NowWeaponHave->elem[element] <= 0) {
+        return "the weapon has no stone of that element";
+    }
+
+    if (weapon->best_elem != element) {
+        weapon->best_elem = static_cast<s8>(element);
+        RefreshWeaponElementVisuals();
+    }
+
+    return nullptr;
+}
 
 bool ElementPickerHasChoice() {
     auto choices = std::make_unique<s8[]>(6);

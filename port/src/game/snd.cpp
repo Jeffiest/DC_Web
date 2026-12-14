@@ -1,3 +1,4 @@
+#include "moonmod/game_hooks.hpp"
 #include "common.h"
 
 #include <libpkt.h>
@@ -2400,6 +2401,10 @@ int SndSoundSyncBG() {
 }
 
 void SndSePlay(int se_no, int vol, int voice) {
+    if (moonmod::ChronicleSeMuted(se_no)) { // MoonFactory: audio.se_mute_set
+        return;
+    }
+
     const SND_SE_INFO *info = GetSeInfo(se_no);
 
     if (info != nullptr) {
@@ -2423,6 +2428,10 @@ namespace {
  * Plays a sound effect at a normalized volume and pan.
  */
 void SndSePlay(int se_no, float volume, float pan, int voice) {
+    if (moonmod::ChronicleSeMuted(se_no)) { // MoonFactory: audio.se_mute_set
+        return;
+    }
+
     const SND_SE_INFO *info = GetSeInfo(se_no);
 
     if (info != nullptr) {

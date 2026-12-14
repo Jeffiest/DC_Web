@@ -627,12 +627,13 @@ namespace {
 /**
  * Returns an item's price, buying or selling, from the item table.
  */
-s16 GetItemMoney(int item_no, int sell) {
+int GetItemMoney(int item_no, int sell) {
+    // MoonFactory: shops.set_price reaches 65535; the table's halfwords are read unsigned.
     if (sell != 0) {
-        return PriceList[item_no - ITEM_ATTACH_START].sell_price;
+        return static_cast<u16>(PriceList[item_no - ITEM_ATTACH_START].sell_price);
     }
 
-    return PriceList[item_no - ITEM_ATTACH_START].buy_price;
+    return static_cast<u16>(PriceList[item_no - ITEM_ATTACH_START].buy_price);
 }
 
 } // namespace

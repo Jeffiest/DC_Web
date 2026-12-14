@@ -3830,7 +3830,7 @@ void SwordDmgCheck1(float amount, int kind) {
     s8           chara = status->cur_chara;
     WEAPON_HAVE *weapon = &status->chara_weapons[chara][status->equipped_weapon_slot[chara]];
     float        was = weapon->durability_f;
-    auto         warn = static_cast<float>(weapon->durability * moonmod::ChronicleLambTransformThreshold(0.2)); // MoonFactory: lamb_wolf_threshold (PW-13)
+    auto         warn = static_cast<float>(weapon->durability * moonmod::ChronicleLambTransformThreshold(0.2)); // MoonFactory: game.constants_set lamb_wolf_threshold, PW-13
 
     int broke = BattleSubWeaponDmg(amount, kind);
 
@@ -6044,7 +6044,7 @@ int Run_TrapCircle(MAP_TRAP_CIRCLE *trap) {
             se = 0xE1;
             break;
         case TRAP_CIRCLE_MONEY_UP: {
-            had_copy *= moonmod::ChronicleCircleFundsUp(); // MoonFactory: dungeons.funds_circle_multiplier_set (the game: 1.2)
+            had_copy *= moonmod::ChronicleFundsCircleBonus(1.2f); // MoonFactory: game.constants_set trap_money_multiplier / funds_circle_multiplier, dungeons.funds_circle_multiplier_set up
             int added = had_copy + 10;
 
             if (had + added >= 0xFFFF) {

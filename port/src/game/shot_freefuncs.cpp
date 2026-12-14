@@ -414,7 +414,8 @@ float SetBattleStyle(int map_no, int preserve_bgm) {
                 SndAmbientPlay(0);
             }
 
-            if (preserve_bgm == 0) {
+            // MoonFactory: audio.se_mute_set battle_bgm keeps the floor's music playing (Enhanced's PNACH 0x1AFFCC).
+            if (preserve_bgm == 0 && !moonmod::ChronicleBattleBgmOff()) {
                 SndSetBgmVolf(bgm_volume);
             }
 

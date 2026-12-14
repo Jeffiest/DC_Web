@@ -160,4 +160,11 @@ void QuickChangeOpenElements(bool elements);
  */
 bool ElementPickerHasChoice();
 
+/**
+ * MoonFactory (weapons.element_set): makes element (WEAPON_ELEMENT_KIND, 5 = none) the equipped weapon's active
+ * element as the element picker does, and refreshes the weapon's colour, stats and Ruby's orb effect.
+ * Returns nullptr when done, else the reason it was refused.
+ */
+const char *SetActiveWeaponElement(int element);
+
 } // namespace dc::game
