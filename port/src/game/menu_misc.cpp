@@ -244,8 +244,10 @@ int ItemUseFunc(CUserStatus *status, int item_no, int chara, int target, WEAPON_
             MenuItemUseVolume = add;
             old += add;
 
-            if (old >= 99) {
-                old = 99;
+            const int defense_cap = moonmod::ChronicleDefenseCap(99); // MoonFactory: player.caps_set defense_cap
+
+            if (old >= defense_cap) {
+                old = defense_cap;
             }
 
             status->defense[chara] = old;
@@ -285,6 +287,10 @@ int ItemUseFunc(CUserStatus *status, int item_no, int chara, int target, WEAPON_
                     case ITEM_FRUIT_OF_EDEN: {
                         s16 limit[6] = {0xAA, 0x8C, 0xAA, 0x8C, 0xB4, 0xA0};
 
+                        for (s16 &entry : limit) { // MoonFactory: player.caps_set max_hp_cap (Enhanced rewrites this table to 250)
+                            entry = static_cast<s16>(moonmod::ChronicleMaxHpCap(entry));
+                        }
+
                         // MoonMod: a registered character's limit is his CombatChara's.
                         if ((old_condition & AILMENT_KNOCKED_OUT) || now_hp <= 0 || !(static_cast<s16>(max_hp) < limit[CombatChara(chara)])) {
                             used = 0;
@@ -304,7 +310,7 @@ int ItemUseFunc(CUserStatus *status, int item_no, int chara, int target, WEAPON_
                         break;
                     }
                     case ITEM_GOURD:
-                        if (max_water <= 90.0f) {
+                        if (max_water <= moonmod::ChronicleGourdThirstLimit(90.0f)) { // MoonFactory: player.caps_set thirst_cap
                             float next = max_water + (&data->vol)[value_no];
                             status->water_max[chara] = next;
                             status->water_now[chara] = next;
@@ -463,7 +469,7 @@ int ItemUseFunc(CUserStatus *status, int item_no, int chara, int target, WEAPON_
 float GetNowWeaponRate(WEAPON_HAVE *weapon) {
     float rate = 1.0f;
 
-    if (weapon != nullptr && weapon->item_no == ITEM_WEAPON_LAMB_S_SWORD && weapon->durability_f <= 0.2f * weapon->durability) {
+    if (weapon != nullptr && weapon->item_no == ITEM_WEAPON_LAMB_S_SWORD && weapon->durability_f <= moonmod::ChronicleLambStatsThreshold(0.2f) * weapon->durability) { // MoonFactory: game.constants_set lamb_human_threshold
         rate = 1.5f;
     }
 
@@ -520,7 +526,7 @@ void MenuWeaponSpSet(CCharacter *chara, WEAPON_HAVE *weapon) {
     int show_broken = 2;
     int show_whole = 1;
 
-    if (weapon->durability_f <= 0.2 * weapon->durability) {
+    if (weapon->durability_f <= moonmod::ChronicleLambTransformThreshold(0.2) * weapon->durability) { // MoonFactory: game.constants_set lamb_wolf_threshold
         show_broken = 1;
         show_whole = 2;
     }

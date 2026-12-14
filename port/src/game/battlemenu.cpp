@@ -7218,6 +7218,9 @@ int ItemMenuMainKey() {
                             } else {
                                 int chara = ItemMenuMode.chara;
                                 int result = ItemUseFunc(BtlMenuStatusPt, BtlHaveItemPt->item_no, chara, ITEM_USE_ON_CHARA, nullptr);
+                                if (result != 0) {
+                                    moonmod::MoonModNoteNativeItemUse(BtlHaveItemPt->item_no, chara); // MoonFactory: game.item_used native=true
+                                }
                                 int sounds[4] = {2, 1, 0x18, -1};
                                 int sound = 0;
 

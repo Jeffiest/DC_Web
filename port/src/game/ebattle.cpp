@@ -1313,7 +1313,7 @@ void EdEyeCamera(CCamera *camera, CCharacter *character) {
     sceVu0RotMatrixY(rotation, rotation, viewAngleH);
     sceVu0ApplyMatrix(reference, rotation, reference);
     character->GetPosition(position);
-    position[1] += 14.0f;
+    position[1] += moonmod::ChronicleTownEyeHeight(14.0f); // MoonFactory: game.constants_set xiao_fp_height
     reference[0] += position[0];
     reference[1] += position[1];
     reference[2] += position[2];

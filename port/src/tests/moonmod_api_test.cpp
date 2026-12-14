@@ -20,6 +20,7 @@
 #include "moonmod/native_resource_overrides.hpp"
 #include "moonmod/chronicle_adapter.hpp"
 #include "moonmod/game_hooks.hpp"
+#include "moonmod/engine_ops.hpp"
 #include "dungeonmap.hpp"
 #include "userstatus.hpp"
 #include "moonmod/runtime.hpp"
@@ -2280,4 +2281,106 @@ TEST(MoonModApi, ChronicleTuningForStatusMapSwapAndTheFatalGuard) {
     EXPECT_EQ(call("dungeons.set_modifiers", "test.a", Json::array({Json{{"monsters", -10}}})).status, ApiCallStatus::InvalidArgument);
     EXPECT_EQ(call("dungeons.set_modifiers", "test.a", Json::array({Json::object()})).status, ApiCallStatus::Ok);
     EXPECT_EQ(DngChestBonusPercent, 0);
+}
+
+// The Enhanced port's engine ops (plan/ENGINE_OPS.md): validation, the hooks the game units read, and the release on unload.
+TEST(MoonModApi, ChronicleEngineOpsValidateSetAndReleaseOnUnload) {
+    using moonmod::ApiCallStatus;
+    using moonmod::Json;
+    moonmod::EngineOpsReset();
+    moonmod::RuntimeConfig config;
+    config.game_id = "chronicle";
+    moonmod::ConfigureChronicleApi(config);
+    for (const char *path : {"render.fov_scale_set", "render.fov_scale_clear", "audio.se_mute_set", "audio.se_mute_clear",
+                             "items.attachment_give", "items.attachments_bag", "items.storage", "items.definition_set",
+                             "game.constants_set", "game.constants_clear", "weapons.element_set", "player.caps_set",
+                             "player.caps_clear", "player.weapon_runtime_set", "player.weapon_runtime_clear",
+                             "player.weapon_runtime_get"}) {
+        const auto capability = std::ranges::find(config.api_capabilities, path, &moonmod::ApiCapability::path);
+        ASSERT_NE(capability, config.api_capabilities.end()) << path;
+        EXPECT_TRUE(capability->supported) << path;
+        ASSERT_NE(moonmod::FindApiOperation(path), nullptr) << path;
+    }
+    auto call = [&](const char *path, std::string_view owner, const Json &args) {
+        return config.api_handler(owner, *moonmod::FindApiOperation(path), args);
+    };
+
+    // E1: the view's x scale, per owner, validated.
+    EXPECT_FLOAT_EQ(moonmod::ChronicleRenderFovScale(), 1.0f);
+    EXPECT_EQ(call("render.fov_scale_set", "a", Json::array({Json{{"scale", 3.0}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call("render.fov_scale_set", "a", Json::array({Json{{"scale", 0.875}, {"extra", 1}}})).status, ApiCallStatus::InvalidArgument);
+    ASSERT_EQ(call("render.fov_scale_set", "a", Json::array({Json{{"scale", 0.875}}})).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleRenderFovScale(), 0.875f);
+    EXPECT_EQ(call("render.fov_scale_clear", "a", Json::array()).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleRenderFovScale(), 1.0f);
+
+    // E2: ids, groups, replacement of the whole set, and release on unload.
+    EXPECT_EQ(call("audio.se_mute_set", "a", Json::array({Json{{"ids", Json::array({5000})}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call("audio.se_mute_set", "a", Json::array({Json{{"groups", Json::array({"nope"})}}})).status, ApiCallStatus::InvalidArgument);
+    ASSERT_EQ(call("audio.se_mute_set", "a", Json::array({Json{{"ids", Json::array({7, 8})}, {"groups", Json::array({"low_weapon_hp_beep", "battle_bgm"})}}})).status,
+              ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleSeMuted(7));
+    EXPECT_TRUE(moonmod::ChronicleSeMuted(22));
+    EXPECT_FALSE(moonmod::ChronicleSeMuted(9));
+    EXPECT_TRUE(moonmod::ChronicleBattleBgmOff());
+    ASSERT_EQ(call("audio.se_mute_set", "a", Json::array({Json{{"group", "attack_voices"}}})).status, ApiCallStatus::Ok);
+    EXPECT_FALSE(moonmod::ChronicleSeMuted(7));
+    EXPECT_TRUE(moonmod::ChronicleSeMuted(156));
+    EXPECT_FALSE(moonmod::ChronicleBattleBgmOff());
+    config.api_owner_unloaded("a");
+    EXPECT_FALSE(moonmod::ChronicleSeMuted(156));
+
+    // E22: caps are retail until set; the highest cap wins; unload restores them.
+    EXPECT_EQ(moonmod::ChronicleMaxHpCap(170), 170);
+    EXPECT_EQ(call("player.caps_set", "a", Json::array({Json{{"max_hp_cap", 0}}})).status, ApiCallStatus::InvalidArgument);
+    ASSERT_EQ(call("player.caps_set", "a", Json::array({Json{{"max_hp_cap", 250}, {"thirst_cap", 110}, {"defense_cap", 99}}})).status,
+              ApiCallStatus::Ok);
+    EXPECT_EQ(moonmod::ChronicleMaxHpCap(170), 250);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleGourdThirstLimit(90.0f), 110.0f);
+    EXPECT_EQ(moonmod::ChronicleDefenseCap(99), 99);
+    config.api_owner_unloaded("a");
+    EXPECT_EQ(moonmod::ChronicleMaxHpCap(170), 170);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleGourdThirstLimit(90.0f), 90.0f);
+
+    // E6/E14: merge per mod, located constants only.
+    EXPECT_EQ(call("game.constants_set", "a", Json::array({Json{{"fog_gate_frames", 50}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call("game.constants_set", "a", Json::array({Json{{"lamb_wolf_threshold", 1.5}}})).status, ApiCallStatus::InvalidArgument);
+    ASSERT_EQ(call("game.constants_set", "a", Json::array({Json{{"lamb_wolf_threshold", 0.5}, {"funds_circle_multiplier", 1.5}}})).status,
+              ApiCallStatus::Ok);
+    ASSERT_EQ(call("game.constants_set", "a", Json::array({Json{{"xiao_fp_height", 5.0}}})).status, ApiCallStatus::Ok);
+    EXPECT_DOUBLE_EQ(moonmod::ChronicleLambTransformThreshold(0.2), 0.5);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleLambStatsThreshold(0.2f), 0.2f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFundsCircleBonus(1.2f), 0.5f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleXiaoFpHeight(14.0f), 5.0f);
+    config.api_owner_unloaded("a");
+    EXPECT_DOUBLE_EQ(moonmod::ChronicleLambTransformThreshold(0.2), 0.2);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFundsCircleBonus(1.2f), 1.2f);
+
+    // E12 and the weapon runtime need a dungeon: they refuse cleanly elsewhere.
+    EXPECT_EQ(call("weapons.element_set", "a", Json::array({Json{{"element", "plasma"}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call("weapons.element_set", "a", Json::array({Json{{"element", "fire"}}})).status, ApiCallStatus::Failed);
+    EXPECT_EQ(call("player.weapon_runtime_set", "a", Json::array({Json{{"attack", -1}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(moonmod::ChronicleWeaponRuntimeAttack(0, 0, 257, 40), 40);
+
+    // E5: stats and bytes are validated before the bag is read.
+    EXPECT_EQ(call("items.attachment_give", "a", Json::array({Json{{"id", 90}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call("items.attachment_give", "a", Json::array({Json{{"id", 200}, {"stats", Json::object()}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call("items.attachment_give", "a", Json::array({Json{{"id", 90}, {"stats", Json{{"bogus", 1}}}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call("items.attachment_give", "a", Json::array({Json{{"id", 90}, {"bytes", Json::array({1, 2})}}})).status, ApiCallStatus::InvalidArgument);
+
+    // E15: validated.
+    EXPECT_EQ(call("items.definition_set", "a", Json::array({Json{{"id", 175}, {"sort", 2}, {"active_slot", true}}})).status, ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call("items.definition_set", "a", Json::array({Json{{"id", 175}, {"stackable", 1}}})).status, ApiCallStatus::InvalidArgument);
+    moonmod::EngineOpsReset();
+}
+
+TEST(MoonModApi, ChronicleSupportsAnswersTrueForTheSaveEvents) {
+    moonmod::RuntimeConfig config;
+    config.game_id = "chronicle";
+    moonmod::ConfigureChronicleApi(config);
+    for (const char *name : {"game.save.written", "game.save.loaded"}) {
+        const auto event = std::ranges::find(moonmod::EventCatalog(), name, &moonmod::EventSpec::name);
+        ASSERT_NE(event, moonmod::EventCatalog().end()) << name;
+        EXPECT_EQ(event->games, "chronicle");
+    }
 }

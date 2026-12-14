@@ -23,6 +23,7 @@
 #include "moonmod/net_session.hpp"
 #include "moonmod/coop_save.hpp"
 #include "moonmod/audio_api.hpp"
+#include "moonmod/engine_ops.hpp"
 #include "moonmod/combat_formula.hpp"
 #include "moonmod/native_resource_overrides.hpp"
 #include "moonmod/runtime.hpp"
@@ -893,7 +894,10 @@ Json CharacterDefinitionJson(const CDngStatusData &status, int character_id, int
             {"in_party", character_id < party_size || CharaJoined(character_id)},
             {"active", status.cur_chara == character_id},
             {"hp", status.hp[character_id]},
-            {"max_hp", status.max_hp[character_id]}};
+            {"max_hp", status.max_hp[character_id]},
+            {"water", status.water_now[character_id]},
+            {"max_water", status.water_max[character_id]},
+            {"defense", status.defense[character_id]}};
     // MoonMod: a registered character also says his name and whom he fights as.
     if (const PlayableChara *extra = ExtraChara(character_id)) {
         out["name"] = extra->name;
@@ -1605,7 +1609,8 @@ ApiCallResult GetPlayer(const Json &args) {
                    {"hp", status->hp[character_id]},
                    {"max_hp", status->max_hp[character_id]},
                    {"water", status->water_now[character_id]},
-                   {"max_water", status->water_max[character_id]}};
+                   {"max_water", status->water_max[character_id]},
+                   {"defense", status->defense[character_id]}};
     const int equipped = status->equipped_weapon_slot[character_id];
     if (equipped >= 0 && equipped < 11) {
         const auto &weapon = status->chara_weapons[character_id][equipped];
@@ -4797,7 +4802,7 @@ ApiCallResult SetEntityScriptInt(const Json &args) {
 ApiCallResult SetEntityScale(std::string_view owner, const Json &args) {
     if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !args[0].contains("entity") ||
         !args[0].contains("scale")) {
-        return Invalid("expected {entity = generation_checked_handle, scale = multiplier from 0.5 to 3.0}");
+        return Invalid("expected {entity = generation_checked_handle, scale = multiplier from 0.05 to 3.0}");
     }
     for (auto field = args[0].begin(); field != args[0].end(); ++field) {
         if (field.key() != "entity" && field.key() != "scale") return Invalid("entities.scale_set accepts only entity and scale");
@@ -4808,10 +4813,10 @@ ApiCallResult SetEntityScale(std::string_view owner, const Json &args) {
     if (!ReadId(args[0]["entity"], handle) || !ReadMonsterHandle(handle, slot, generation)) {
         return Invalid("entity must be a generation-checked Chronicle monster handle");
     }
-    if (!args[0]["scale"].is_number()) return Invalid("scale must be a finite multiplier from 0.5 to 3.0");
+    if (!args[0]["scale"].is_number()) return Invalid("scale must be a finite multiplier from 0.05 to 3.0");
     const double requested = args[0]["scale"].get<double>();
-    if (!std::isfinite(requested) || requested < 0.5 || requested > 3.0) {
-        return Invalid("scale must be a finite multiplier from 0.5 to 3.0");
+    if (!std::isfinite(requested) || requested < 0.05 || requested > 3.0) {
+        return Invalid("scale must be a finite multiplier from 0.05 to 3.0");
     }
     CDngStatusData *status = CurrentStatus();
     CMonstorUnit *unit = NowMonstorUnit;
@@ -6355,10 +6360,11 @@ ApiCallResult GetQuickItemSlots(const Json &args) {
                                           ? GetCommonItemInfo(item_no)
                                           : nullptr;
         if (common == nullptr || common->kind != ITEMKIND_ITEM) {
-            slots.push_back({{"slot", index + 1}, {"item_no", nullptr}, {"id", nullptr}, {"count", 0}});
+            slots.push_back({{"slot", index + 1}, {"item_no", nullptr}, {"id", nullptr}, {"count", 0}, {"selected", itemNowSel == index + 1}});
             continue;
         }
-        slots.push_back({{"slot", index + 1}, {"item_no", item_no}, {"id", ItemStableId(item_no)}, {"count", count}});
+        slots.push_back({{"slot", index + 1}, {"item_no", item_no}, {"id", ItemStableId(item_no)}, {"count", count},
+                         {"selected", itemNowSel == index + 1}});
     }
     return {ApiCallStatus::Ok, std::move(slots), {}};
 }
@@ -6982,6 +6988,7 @@ Json WeaponDefinitionJson(int item_no, const COM_ITEM_INFO &common, const WEAPON
                    {"elements", std::move(elements)},
                    {"monster_effectiveness", std::move(monster_effectiveness)},
                    {"socket_count", weapon.hole_num},
+                   {"hole", Json::array({weapon.hole[0], weapon.hole[1], weapon.hole[2], weapon.hole[3], weapon.hole[4], weapon.hole[5]})},
                    {"experience", {{"base", weapon.exp_base}, {"per_level", weapon.exp_per_level}}},
                    {"chain_position", weapon.chain_pos},
                    {"build_up_masks", {weapon.buildup_mask0, weapon.buildup_mask1}},
@@ -12306,15 +12313,15 @@ ApiCallResult SetWeaponStats(const Json &args) {
         return Invalid("expected {id = weapon_id, character = optional character_id, slot = optional 0-10, attack?, endurance?, speed?, magic?, durability?, elem?, vs_monster?, flags?}");
     }
     const Json &selector = args[0];
-    static const std::array<std::string_view, 11> fields = {
-        "id", "character", "slot", "attack", "endurance", "speed", "magic", "durability", "elem", "vs_monster", "flags"};
+    static const std::array<std::string_view, 12> fields = {
+        "id", "character", "slot", "attack", "endurance", "speed", "magic", "durability", "elem", "vs_monster", "flags", "level"};
     for (auto field = selector.begin(); field != selector.end(); ++field) {
         if (std::find(fields.begin(), fields.end(), field.key()) == fields.end()) {
             return Invalid("unsupported weapon stat field '" + field.key() + "'");
         }
     }
-    const std::array<std::string_view, 8> stat_fields = {
-        "attack", "endurance", "speed", "magic", "durability", "elem", "vs_monster", "flags"};
+    const std::array<std::string_view, 9> stat_fields = {
+        "attack", "endurance", "speed", "magic", "durability", "elem", "vs_monster", "flags", "level"};
     if (std::none_of(stat_fields.begin(), stat_fields.end(), [&selector](std::string_view name) {
             return selector.contains(name);
         })) {
@@ -12367,8 +12374,12 @@ ApiCallResult SetWeaponStats(const Json &args) {
         }
     }
 
+    int next_level = target->level;
+    if (selector.contains("level") && !ReadBoundedInt(selector, "level", 1, 99, next_level)) {
+        return Invalid("level must be an integer from 1 to 99");
+    }
     Json previous = {{"attack", target->attack}, {"endurance", target->endurance}, {"speed", target->speed},
-                     {"magic", target->magic}, {"durability", target->durability},
+                     {"magic", target->magic}, {"durability", target->durability}, {"level", target->level},
                      {"flags", static_cast<std::uint16_t>(target->flags)}};
     previous["elem"] = Json::array();
     previous["vs_monster"] = Json::array();
@@ -12389,6 +12400,7 @@ ApiCallResult SetWeaponStats(const Json &args) {
     std::copy(next_elem.begin(), next_elem.end(), target->elem);
     std::copy(next_vs_monster.begin(), next_vs_monster.end(), target->vs_monster);
     target->flags = static_cast<s16>(static_cast<std::uint16_t>(next_flags));
+    target->level = static_cast<s16>(next_level);
 
     target->best_elem = -1;
     int best_element_value = 0;
@@ -12400,7 +12412,7 @@ ApiCallResult SetWeaponStats(const Json &args) {
         }
     }
     Json current = {{"attack", target->attack}, {"endurance", target->endurance}, {"speed", target->speed},
-                    {"magic", target->magic}, {"durability", target->durability},
+                    {"magic", target->magic}, {"durability", target->durability}, {"level", target->level},
                     {"durability_current", target->durability_f}, {"flags", static_cast<std::uint16_t>(target->flags)},
                     {"best_elem", target->best_elem}};
     current["elem"] = Json::array();
@@ -12410,7 +12422,8 @@ ApiCallResult SetWeaponStats(const Json &args) {
     const bool changed = previous["attack"] != current["attack"] || previous["endurance"] != current["endurance"] ||
         previous["speed"] != current["speed"] || previous["magic"] != current["magic"] ||
         previous["durability"] != current["durability"] || previous["elem"] != current["elem"] ||
-        previous["vs_monster"] != current["vs_monster"] || previous["flags"] != current["flags"];
+        previous["vs_monster"] != current["vs_monster"] || previous["flags"] != current["flags"] ||
+        previous["level"] != current["level"];
     return {ApiCallStatus::Ok,
             {{"id", WeaponStableId(item_no)}, {"native_item_no", item_no},
              {"character", kCharacterIds[character_id]}, {"slot", slot},
@@ -13084,7 +13097,7 @@ ApiCallResult SetShopPrice(std::string_view owner, const Json &args) {
     if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
         !args[0].contains("item_id") ||
         (!args[0].contains("buy_price") && !args[0].contains("sell_price"))) {
-        return Invalid("expected {item_id, buy_price = optional 0..32767, sell_price = optional 0..32767}");
+        return Invalid("expected {item_id, buy_price = optional 0..65535, sell_price = optional 0..65535}");
     }
     int item_no = -1;
     if (!ReadShopItemOrWeaponNo(args[0]["item_id"], item_no)) {
@@ -13096,12 +13109,12 @@ ApiCallResult SetShopPrice(std::string_view owner, const Json &args) {
     if (price_owner != g_shop_price_owners.end() && price_owner->second != owner) {
         return Failed("this native item price is already owned by another mod");
     }
-    int buy_price = PriceList[price_idx].buy_price;
-    int sell_price = PriceList[price_idx].sell_price;
-    if (args[0].contains("buy_price") && !ReadBoundedInt(args[0], "buy_price", 0, 32767, buy_price)) {
+    int buy_price = static_cast<std::uint16_t>(PriceList[price_idx].buy_price);
+    int sell_price = static_cast<std::uint16_t>(PriceList[price_idx].sell_price);
+    if (args[0].contains("buy_price") && !ReadBoundedInt(args[0], "buy_price", 0, 65535, buy_price)) {
         return Invalid("buy_price must be an integer from 0 to 32767");
     }
-    if (args[0].contains("sell_price") && !ReadBoundedInt(args[0], "sell_price", 0, 32767, sell_price)) {
+    if (args[0].contains("sell_price") && !ReadBoundedInt(args[0], "sell_price", 0, 65535, sell_price)) {
         return Invalid("sell_price must be an integer from 0 to 32767");
     }
     if (!g_original_shop_prices.contains(price_idx)) {
@@ -13987,6 +14000,7 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
     if (operation.path == "player.set") return SetPlayer(args);
     if (operation.path == "player.thirst_get") return GetThirst(args);
     if (operation.path == "player.thirst_set") return SetThirst(args);
+    if (const std::optional<ApiCallResult> engine_op = EngineOpsCall(mod_id, operation, args)) return *engine_op; // E1/E2/E5/E6/E12/E15/E22/E23
     if (operation.path == "player.tuning_set") return SetPlayerTuning(mod_id, args);
     if (operation.path == "player.tuning_clear") return ClearPlayerTuning(mod_id, args);
     if (operation.path == "player.invincible") return SetPlayerInvincible(args);
@@ -14213,18 +14227,23 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
         CDngStatusData *status = CurrentStatus();
         if (status == nullptr) return Failed("the game has no active save inventory");
         std::vector<int> seen;
+        std::map<int, int> first_slot; // the bag slot (0-based) of an item's first occurrence; absent when only a quick slot holds it
         const auto note = [&seen](int item_no) {
             if (item_no >= ITEM_DUNGEON_START && item_no < ITEM_WEAPON_START && std::ranges::find(seen, item_no) == seen.end()) seen.push_back(item_no);
         };
         const int capacity = std::clamp<int>(status->item_pack.num, 0, 103);
-        for (int index = 0; index < capacity; ++index) note(status->item_pack.item[index]);
+        for (int index = 0; index < capacity; ++index) {
+            note(status->item_pack.item[index]);
+            first_slot.emplace(status->item_pack.item[index], index);
+        }
         for (int index = 0; index < 3; ++index) note(status->item_pack.quick_item_slot[index]);
         Json items = Json::array();
         for (const int item_no : seen) {
             const int count = GetNowItemNum(static_cast<short>(item_no), &status->item_pack);
             if (count <= 0) continue;
+            const auto slot = first_slot.find(item_no);
             items.push_back({{"id", ItemStableId(item_no)}, {"item_no", item_no}, {"count", count},
-                             {"name", OwnedItemName(item_no)}});
+                             {"name", OwnedItemName(item_no)}, {"first_slot", slot == first_slot.end() ? Json(nullptr) : Json(slot->second)}});
         }
         return {ApiCallStatus::Ok, {{"items", std::move(items)}}, {}};
     }
@@ -15192,6 +15211,9 @@ void ClearChroniclePlayerTuning(std::string_view owner) {
     std::erase_if(g_player_tuning_requests, [owner](const auto &entry) { return entry.first == owner; });
     RefreshPlayerTuning();
 }
+
+// The town first-person camera's height: Xiao's is a mod's constant (game.constants_set xiao_fp_height).
+float ChronicleTownEyeHeight(float retail) { return g_town_character == CHARA_XIAO ? ChronicleXiaoFpHeight(retail) : retail; }
 
 void ResetChroniclePlayerTuningForTests() {
     g_player_tuning_requests.clear();
@@ -17258,6 +17280,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
                         return true;
                     },
                     [] { SndBgmStop(); }});
+    for (const std::string_view path : EngineOpsPaths()) config.api_capabilities.push_back({std::string(path), true, {}});
     for (const char *path : {"audio.se_play", "audio.bgm_play", "audio.bgm_stop"}) {
         config.api_capabilities.push_back({path, true, {}});
     }
@@ -17276,6 +17299,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
         RefreshChronicleWheelMode();
         UnloadChronicleAnimations(mod_id);
         UnloadModText(mod_id);
+        EngineOpsOwnerUnloaded(mod_id);
         UnloadModNpcs(mod_id);
         g_combat_damage_formulas.RemoveOwner(mod_id);
         g_player_damage_formulas.RemoveOwner(mod_id);

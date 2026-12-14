@@ -284,9 +284,33 @@ void  QueueChronicleMonsterHit(CMonstorUnit *unit, int slot, int attacker, int w
 void  ChronicleMonsterDefeated(CMonstorUnit *unit, int slot, bool scripted);
 bool  ChronicleTryEnemyVarietySurvival(CMonstorUnit *unit, int slot, int &damage);
 
+// Engine ops of the Enhanced port (plan/ENGINE_OPS.md). Each takes the retail value or answers "unchanged" when no mod set it.
+float  ChronicleRenderFovScale();                          // render.fov_scale_set: x scale of the view matrix (1 = retail)
+bool   ChronicleSeMuted(int se_no);                        // audio.se_mute_set: SndSePlay drops this sound effect
+bool   ChronicleBattleBgmOff();                            // audio.se_mute_set group battle_bgm
+int    ChronicleMaxHpCap(int retail);                      // player.caps_set max_hp_cap (a Fruit of Eden's limit)
+float  ChronicleGourdThirstLimit(float retail);            // player.caps_set thirst_cap (a Gourd works while max water <= this)
+int    ChronicleDefenseCap(int retail);                    // player.caps_set defense_cap
+double ChronicleLambTransformThreshold(double retail);     // game.constants_set lamb_wolf_threshold
+float  ChronicleLambStatsThreshold(float retail);          // game.constants_set lamb_human_threshold
+float  ChronicleFundsCircleBonus(float retail);            // game.constants_set funds_circle_multiplier (as a bonus: multiplier - 1)
+float  ChronicleTownBgmStartHour(float retail);            // game.constants_set town_bgm_start_hour
+float  ChronicleFishBiteRadius(float retail);              // game.constants_set fishing_bite_radius
+float  ChronicleXiaoFpHeight(float retail);                // game.constants_set xiao_fp_height
+float  ChronicleTownEyeHeight(float retail);               // the town first-person camera's height for the walking character
+int    ChronicleWeaponRuntimeAttack(int chara, int slot, int item_no, int computed); // player.weapon_runtime_set
+void   MoonModNoteNativeItemUse(int item_no, int chara);   // the item menu used an item: game.item_used native = true
+
 } // namespace moonmod
 
 namespace dc::game {
+
+/**
+ * The native save was written (written = true, SaveToMc) or a save was loaded (LoadFromMc): queues
+ * game.save.written / game.save.loaded with {slot_id (file_no + 1), slot_generation}; a negative file_no
+ * (the autosave) reports both as null. Called by memorycardaccess.cpp after the file work succeeded.
+ */
+void MoonModNoteSave(bool written, int file_no);
 
 /**
  * buildEventData's chest count with a mod's bonus applied (dungeonmap_moonmod.cpp).

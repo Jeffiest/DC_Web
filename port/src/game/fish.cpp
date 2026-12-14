@@ -1,3 +1,4 @@
+#include "moonmod/game_hooks.hpp"
 #include "fish.hpp"
 
 #include <libvu0.h>
@@ -113,7 +114,7 @@ int CFish::EatFood() {
         return 0;
     }
 
-    if (DistVector(food_position, position) > 1.0f) {
+    if (DistVector(food_position, position) > moonmod::ChronicleFishBiteRadius(1.0f)) { // MoonFactory: game.constants_set fishing_bite_radius
         return 0;
     }
 

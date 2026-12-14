@@ -1,4 +1,5 @@
 #include "moonmod/audio_api.hpp"
+#include "moonmod/engine_ops.hpp"
 #include "moonmod/symlinks.hpp"
 
 #include <algorithm>
@@ -231,6 +232,8 @@ AudioApi::~AudioApi() {
 
 ApiCallResult AudioApi::Call(std::string_view mod_id, const std::filesystem::path &package_root,
                              const ApiOperationSpec &operation, const Json &arguments) {
+    // audio.se_mute_set / _clear live with the engine ops (they gate the game's own sound effects, no package audio).
+    if (const std::optional<ApiCallResult> engine_op = EngineOpsCall(mod_id, operation, arguments)) return *engine_op;
     if (operation.path == "audio.register") {
         Json definition;
         std::string error;

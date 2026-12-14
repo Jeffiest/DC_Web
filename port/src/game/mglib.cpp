@@ -251,6 +251,14 @@ void SetViewMatrix(sceVu0FMATRIX view) {
     // Progressive frames need no field squeeze in eye space: x and y keep one scale.
     sceVu0CopyMatrix(mgRenderInfo.view_scaled, view);
 
+    // MoonFactory: render.fov_scale_set (Enhanced's PNACH 0x12DF78): retail's MGSetViewMatrix_sub takes x_scale 1.0.
+    if (const float fov = moonmod::ChronicleRenderFovScale(); fov != 1.0f) {
+        sceVu0FMATRIX x_scale;
+        sceVu0UnitMatrix(x_scale);
+        x_scale[0][0] = fov;
+        MulMatrix(mgRenderInfo.view_scaled, x_scale, view);
+    }
+
     sceVu0FMATRIX screen;
     sceVu0UnitMatrix(screen);
     screen[0][0] = mgRenderInfo.scale[0];
