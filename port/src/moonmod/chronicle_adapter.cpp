@@ -1951,7 +1951,7 @@ ApiCallResult TownBgmSilentEndSet(std::string_view mod_id, const Json &args) {
     }
     const double hour = args[0]["hour"].get<double>();
     if (!std::isfinite(hour) || hour < 4.0 || hour > 12.0) return Invalid("hour must be from 4 through 12");
-    if (!g_bgm_silent_owner.empty() && g_bgm_silent_owner != mod_id && g_bgm_silent_end != 11.0f) {
+    if (!g_bgm_silent_owner.empty() && g_bgm_silent_owner != mod_id) {
         return Failed("another mod (" + g_bgm_silent_owner + ") already sets the town music hour");
     }
     // One storage: the constant town_bgm_start_hour (game.constants_set); 11 is the game's, so it gives the hour back.
@@ -1968,7 +1968,7 @@ ApiCallResult FishingBiteDistanceSet(std::string_view mod_id, const Json &args) 
     }
     const double distance = args[0]["distance"].get<double>();
     if (!std::isfinite(distance) || distance < 0.25 || distance > 8.0) return Invalid("distance must be from 0.25 through 8");
-    if (!g_fish_bite_owner.empty() && g_fish_bite_owner != mod_id && g_fish_bite_distance != 1.0f) {
+    if (!g_fish_bite_owner.empty() && g_fish_bite_owner != mod_id) {
         return Failed("another mod (" + g_fish_bite_owner + ") already sets the bite distance");
     }
     // One storage: the constant fishing_bite_radius (game.constants_set); 1 is the game's, so it gives the distance back.
