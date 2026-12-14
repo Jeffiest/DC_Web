@@ -1480,6 +1480,21 @@ int BattleMenuCharaKey() {
 
                         break;
                     }
+                    case BATTLE_MENU_MODE_TOWN: {
+                        // MoonFactory: party.town_menu_rule_set -- the Allies page in town walks as the one picked, when
+                        // recruited and the area allows; else the game's error beep.
+                        bool switched = false;
+
+                        for (int i = 0; i < MenuChara.slot_count && !switched; i++) {
+                            if (SysChara[i].place == 0) {
+                                switched = moonmod::ChronicleTownMenuSelect(SysChara[i].chara);
+                                break;
+                            }
+                        }
+
+                        ComMenuSePlay(switched ? MENU_SOUND_CONFIRM : MENU_SOUND_REFUSE);
+                        break;
+                    }
                     default:
                         ComMenuSePlay(MENU_SOUND_REFUSE);
                         break;

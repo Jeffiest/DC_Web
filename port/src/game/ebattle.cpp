@@ -1313,7 +1313,7 @@ void EdEyeCamera(CCamera *camera, CCharacter *character) {
     sceVu0RotMatrixY(rotation, rotation, viewAngleH);
     sceVu0ApplyMatrix(reference, rotation, reference);
     character->GetPosition(position);
-    position[1] += 14.0f;
+    position[1] += moonmod::ChronicleTownEyeHeight(14.0f); // MoonFactory: party.town_ally_rules_set xiao_fp_height
     reference[0] += position[0];
     reference[1] += position[1];
     reference[2] += position[2];
@@ -2009,7 +2009,9 @@ void EdMoveChara() {
         EdMoveCharaInfo.event_ready = false;
         ED_EVENT_PARAM *param = &EdMoveCharaInfo.param;
 
-        if (EdGetEvent(points, point_count, param, here, heading, time) != 0) {
+        // MoonFactory: party.town_ally_rules_set event_points -- a walking ally may not trigger the town's event points.
+        if (moonmod::ChronicleTownAllyAllows(moonmod::kTownAllyEventPoints) &&
+            EdGetEvent(points, point_count, param, here, heading, time) != 0) {
             if (param->kind == ED_EVENT_POINT_ITEM_BOX && PadDown(0x40) != 0 && (viewMode == 0 || interior != 0)) {
                 int item = param->point->side;
                 int refused = EdCheckGetItem(item);
@@ -2036,7 +2038,9 @@ void EdMoveChara() {
                 event_no = param->point->side;
             }
 
-            if (param->kind == ED_EVENT_POINT_LADDER_BOTTOM || param->kind == ED_EVENT_POINT_LADDER_TOP) {
+            // MoonFactory: party.town_ally_rules_set stairs -- ladders and stairs are the game's ladder event points.
+            if ((param->kind == ED_EVENT_POINT_LADDER_BOTTOM || param->kind == ED_EVENT_POINT_LADDER_TOP) &&
+                moonmod::ChronicleTownAllyAllows(moonmod::kTownAllyStairs)) {
                 EdEventInfo.draw_exclamation_mark = true;
 
                 if (PadDown(0x40) != 0 && (interior != 0 || viewMode == 0)) {
@@ -2050,6 +2054,14 @@ void EdMoveChara() {
 
         if (near_villager >= 10) {
             near_villager = -1;
+        }
+
+        // MoonFactory: characters.villager_chat -- a mod asked for a resident's own chat; run it now the town can.
+        if (const int chat = ChronicleTakeVillagerChat(); chat >= 0 && acted == 0 && key_lock == 0 &&
+                                                           (viewMode == 0 || interior != 0) &&
+                                                           EdTalkModeInit(&EdVillager[chat], -1) != 0) {
+            event_no = 0x100;
+            acted = true;
         }
 
         // A mod's villager: the talk button runs its native event, or tells the mod.
@@ -2067,6 +2079,14 @@ void EdMoveChara() {
 
         if (acted == 0 && (viewMode == 0 || interior != 0) && near_villager >= 0 && EdVillagerInfo[near_villager].talk_event_no > 0 && EdVillagerInfo[near_villager].talk_event_level != 0 && EdTalkModeInit(&EdVillager[near_villager], -1) != 0) {
             event_no = EdVillagerInfo[near_villager].talk_event_no;
+            acted = true;
+        }
+
+        // MoonFactory: characters.register native = true -- a town resident a mod hooked: after their story events the
+        // talk button tells the mod (game.npc.talk); characters.villager_chat runs their own chat after.
+        if (acted == 0 && PadDown(0x40) != 0 && (viewMode == 0 || interior != 0) && key_lock == 0 && near_villager >= 0 &&
+            ChronicleModVillagerHookInSlot(near_villager) >= 0) {
+            moonmod::ChronicleModVillagerTalked(ChronicleModVillagerHookInSlot(near_villager));
             acted = true;
         }
 
@@ -2384,6 +2404,9 @@ void EdMoveChara() {
                             if (fish_kind < 0) {
                                 fishing_mes = ED_FISHING_MES_DONE;
                             } else {
+                                // MoonFactory: fishing.weights_set -- the points this fish is worth; game.fish.caught.
+                                fish_points = moonmod::ChronicleFishPoints(fish_kind, fish_points);
+                                moonmod::ChronicleFishCaught(fish_kind, AngleFish != nullptr ? AngleFish->size : 0.0f);
                                 if (fish_kind == 5 || fish_kind == 17) {
                                     int *caught = &SaveData->mardan_garayan_caught;
                                     (*caught)++;

@@ -34,6 +34,7 @@
 #include <charconv>
 #include <cctype>
 #include <cmath>
+#include <tuple>
 #include <sstream>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,8 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <set>
+#include "dialog/framework.hpp"
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -565,6 +568,8 @@ struct ModNpc {
     float facing_degrees = 0.0f;
     int talk_event = 0;
     int index = -1;
+    bool native = false;   // the town's own resident `model` is this villager
+    bool stand_in = false; // native: stands at position while the resident is away
 };
 
 std::map<std::string, ModNpc, std::less<>> g_mod_npcs;
@@ -1252,30 +1257,54 @@ ApiCallResult GetCharacter(const Json &args) {
     return {ApiCallStatus::Ok, CharacterDefinitionJson(*status, character_id, party_size), {}};
 }
 
+// The game's folder for a map's characters: gedit/e0N for the towns (0-8), gedit/sNN for the field maps (MapNo - 10).
+std::string NpcModelPath(int map_no, const std::string &model) {
+    char folder[16];
+    if (map_no > 10) std::snprintf(folder, sizeof folder, "s%02d", map_no - 10);
+    else std::snprintf(folder, sizeof folder, "e%02d", map_no + 1);
+    return std::string("gedit/") + folder + "/chara/" + model + ".chr";
+}
+
 Json ModNpcJson(const ModNpc &npc) {
-    const int slot = ChronicleModVillagerSlot(npc.index);
-    return {{"id", npc.id}, {"kind", "npc"}, {"name", npc.name}, {"owner", npc.owner}, {"town_id", npc.town_id},
-            {"model", npc.model}, {"game_path", "gedit/e0" + std::to_string(npc.town_id + 1) + "/chara/" + npc.model + ".chr"},
-            {"position", {{"x", npc.position[0]}, {"y", npc.position[1]}, {"z", npc.position[2]}}},
-            {"facing", npc.facing_degrees}, {"talk_event", npc.talk_event == 0 ? Json(nullptr) : Json(npc.talk_event)},
-            {"in_town", slot >= 0}, {"villager_slot", slot < 0 ? Json(nullptr) : Json(slot)}, {"status", "registered"}};
+    const int own_slot = ChronicleModVillagerSlot(npc.index);
+    const int native_slot = npc.native ? ChronicleModVillagerNativeSlot(npc.index) : -1;
+    const int slot = native_slot >= 0 ? native_slot : own_slot;
+    Json json = {{"id", npc.id}, {"kind", "npc"}, {"name", npc.name}, {"owner", npc.owner}, {"town_id", npc.town_id},
+                 {"model", npc.model}, {"game_path", NpcModelPath(npc.town_id, npc.model)},
+                 {"position", {{"x", npc.position[0]}, {"y", npc.position[1]}, {"z", npc.position[2]}}},
+                 {"facing", npc.facing_degrees}, {"talk_event", npc.talk_event == 0 ? Json(nullptr) : Json(npc.talk_event)},
+                 {"in_town", slot >= 0}, {"villager_slot", slot < 0 ? Json(nullptr) : Json(slot)}, {"status", "registered"}};
+    if (npc.native) {
+        json["native"] = true;
+        json["stand_in"] = npc.stand_in;
+        json["resident_in_town"] = native_slot >= 0;
+    }
+    return json;
 }
 
 ApiCallResult RegisterNpc(std::string_view mod_id, const Json &definition) {
     for (auto field = definition.begin(); field != definition.end(); ++field) {
         if (field.key() != "id" && field.key() != "kind" && field.key() != "name" && field.key() != "town_id" &&
             field.key() != "model" && field.key() != "position" && field.key() != "facing" &&
-            field.key() != "talk_event") {
-            return Invalid("npc definitions accept only id, kind, name, town_id, model, position, facing, and talk_event");
+            field.key() != "talk_event" && field.key() != "native") {
+            return Invalid("npc definitions accept only id, kind, name, town_id, model, position, facing, talk_event, and native");
         }
+    }
+    bool native = false;
+    if (const auto native_it = definition.find("native"); native_it != definition.end()) {
+        if (!native_it->is_boolean()) return Invalid("native must be a boolean");
+        native = native_it->get<bool>();
     }
     const auto id_it = definition.find("id");
     const auto name_it = definition.find("name");
     const auto model_it = definition.find("model");
     const auto position_it = definition.find("position");
     if (id_it == definition.end() || !id_it->is_string() || name_it == definition.end() || !name_it->is_string() ||
-        model_it == definition.end() || !model_it->is_string() || position_it == definition.end()) {
-        return Invalid("npc definition requires string id, name and model fields and a position");
+        model_it == definition.end() || !model_it->is_string() || (position_it == definition.end() && !native)) {
+        return Invalid("npc definition requires string id, name and model fields and a position (optional when native)");
+    }
+    if (native && definition.contains("talk_event")) {
+        return Invalid("a native npc is the town's own resident: talk reaches the mod, so it takes no talk_event");
     }
     std::string qualified_id;
     if (!QualifyModContentId(mod_id, id_it->get_ref<const std::string &>(), qualified_id, "npc")) {
@@ -1285,22 +1314,27 @@ ApiCallResult RegisterNpc(std::string_view mod_id, const Json &definition) {
     if (name.empty() || name.size() > 63 || name.find('\0') != std::string::npos) {
         return Invalid("npc name must contain 1-63 bytes");
     }
+    // A mod's own villager stands in a Georama town (0-4); a native resident's town_id is any map number (0-99): the
+    // towns, Brownboo (14), Yellow Drops (23), Dark Heaven Castle (38), the Sun and Moon area (42).
     int town_id = -1;
-    if (!ReadBoundedInt(definition, "town_id", 0, TOWN_COUNT - 1, town_id)) {
-        return Invalid("town_id must be a Georama town from 0 through 4");
+    if (!ReadBoundedInt(definition, "town_id", 0, native ? 99 : TOWN_COUNT - 1, town_id)) {
+        return Invalid(native ? "town_id must be a map number from 0 through 99" : "town_id must be a Georama town from 0 through 4");
     }
     const std::string &model = model_it->get_ref<const std::string &>();
     if (model.empty() || model.size() > 31 ||
         !std::ranges::all_of(model, [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; })) {
         return Invalid("model must be a villager model stem of 1-31 lowercase letters, digits or '_'");
     }
-    const std::string game_path = "gedit/e0" + std::to_string(town_id + 1) + "/chara/" + model + ".chr";
+    const std::string game_path = NpcModelPath(town_id, model);
     if (!NativeMonsterAssetReady(mod_id, game_path) && !dc::data::DataFileExists(game_path)) {
         return Failed("model must be a villager model in that town (" + game_path +
                       ") or this mod's own 1 byte through 2 MiB resources.override for it");
     }
     std::array<float, 4> position{};
-    if (!ReadVector3(*position_it, position, 100000.0f)) return Invalid("position must be {x, y, z} within 100000");
+    if (position_it != definition.end() && !ReadVector3(*position_it, position, 100000.0f)) {
+        return Invalid("position must be {x, y, z} within 100000");
+    }
+    const bool stand_in = native && position_it != definition.end();
     double facing = 0.0;
     if (const auto facing_it = definition.find("facing"); facing_it != definition.end()) {
         if (!facing_it->is_number() || !std::isfinite(facing_it->get<double>())) return Invalid("facing must be degrees");
@@ -1319,12 +1353,14 @@ ApiCallResult RegisterNpc(std::string_view mod_id, const Json &definition) {
             index = candidate;
         }
     }
-    if (index < 0) return Failed("Chronicle supports up to 4 mod villagers (the free villager slots)");
+    if (index < 0) return Failed("Chronicle supports up to 16 mod villagers across the towns");
     const float facing_radians = static_cast<float>(facing * 3.14159265358979323846 / 180.0);
     if (!SetChronicleModVillager(index, town_id, model.c_str(), position.data(), facing_radians, talk_event)) {
         return Failed("the native villager table rejected this npc");
     }
-    ModNpc npc{qualified_id, std::string(mod_id), name, town_id, model, position, static_cast<float>(facing), talk_event, index};
+    SetChronicleModVillagerNative(index, native, stand_in);
+    ModNpc npc{qualified_id, std::string(mod_id), name, town_id, model, position, static_cast<float>(facing), talk_event, index,
+               native, stand_in};
     auto [entry, inserted] = g_mod_npcs.emplace(qualified_id, std::move(npc));
     (void)inserted;
     return {ApiCallStatus::Ok, ModNpcJson(entry->second), {}};
@@ -1333,6 +1369,9 @@ ApiCallResult RegisterNpc(std::string_view mod_id, const Json &definition) {
 void UnloadModNpcs(std::string_view mod_id) {
     for (auto it = g_mod_npcs.begin(); it != g_mod_npcs.end();) {
         if (mod_id.empty() || it->second.owner == mod_id) {
+            if (const int slot = ChronicleModVillagerNativeSlot(it->second.index); slot >= 0) {
+                ChronicleRequestVillagerChat(-1);
+            }
             SetChronicleModVillager(it->second.index, 0, "", nullptr, 0.0f, 0);
             it = g_mod_npcs.erase(it);
         } else {
@@ -1340,6 +1379,523 @@ void UnloadModNpcs(std::string_view mod_id) {
         }
     }
 }
+// characters.villager_chat({id}): the hooked town resident's own chat, the next town frame that can run it (after a
+// mod's panel for them closes, say). Only for this mod's native npc while the resident is in town.
+ApiCallResult VillagerChat(std::string_view mod_id, const Json &args) {
+    const Json &definition = args.is_array() && args.size() == 1 ? args[0] : args;
+    if (!definition.is_object() || definition.size() != 1 || !definition.contains("id") || !definition["id"].is_string()) {
+        return Invalid("characters.villager_chat expects {id}");
+    }
+    std::string qualified_id;
+    if (!QualifyModContentId(mod_id, definition["id"].get_ref<const std::string &>(), qualified_id, "npc")) {
+        return Invalid("id must be one of this mod's npcs");
+    }
+    const auto npc = g_mod_npcs.find(qualified_id);
+    if (npc == g_mod_npcs.end() || npc->second.owner != mod_id) return Invalid("id must be one of this mod's npcs");
+    if (!npc->second.native) return Invalid("only a native npc (the town's own resident) has a chat of their own");
+    const int slot = ChronicleModVillagerNativeSlot(npc->second.index);
+    if (slot < 0) return Failed("that resident is not in the town now");
+    ChronicleRequestVillagerChat(slot);
+    return {ApiCallStatus::Ok, {{"id", qualified_id}, {"villager_slot", slot}}, {}};
+}
+
+// ---- Town ops (E17-E21): talk text and options, the Allies menu, ally rules, the town clock, fishing. All of it is
+// mod-owned state: nothing here changes the game until a mod sets it, and a mod's unload (UnloadTownOps) takes it back.
+
+// The id a mod names a town resident by: the 16-bit id of the model stem (p01a: "01" as a little-endian short) in the
+// towns and the Sun and Moon area, and the villager table entry in Brownboo (14) and Yellow Drops (23).
+int TownNpcKey(int area, const char *name, int info_id) {
+    if (area == 14 || area == 23) return info_id;
+    if (name == nullptr || name[0] == '\0' || name[1] == '\0' || name[2] == '\0') return -1;
+    return static_cast<unsigned char>(name[1]) | (static_cast<unsigned char>(name[2]) << 8);
+}
+
+Json TownTalkerJson() {
+    if (g_town_loaded_character > CHARA_TOAN && g_town_loaded_character < static_cast<int>(kCharacterIds.size())) {
+        return kCharacterIds[g_town_loaded_character];
+    }
+    return nullptr; // Toan
+}
+
+bool InTownScene() { return mode == GAME_MODE_EDIT && MapNo >= 0 && MapNo < DUNGEON_MAP_BASE; }
+
+struct TalkOverride {
+    std::string owner;
+    std::string text;
+    bool once = false;
+};
+std::map<std::pair<int, std::string>, TalkOverride> g_talk_overrides; // (area, npc id or model stem as text)
+std::string g_pending_talk_override;
+bool g_pending_talk_override_set = false;
+// The talk whose game.npc.talk / game.npc.option handler is running: its characters.talk_override is the talk's own.
+struct TalkNow {
+    bool active = false;
+    int area = -1;
+    int npc = -1;
+    std::string name;
+};
+TalkNow g_talk_now;
+// The talk begun last (ChronicleVillagerTalkStarted), until its greeting is shown (ChronicleVillagerTalkShown).
+struct TalkContext {
+    bool valid = false;
+    bool publish = true; // false: a hooked resident, whose game.npc.talk was the hook's
+    int area = -1;
+    int npc = -1;
+    int info_id = -1;
+    std::string name;
+};
+TalkContext g_talk_context;
+
+struct TalkOption {
+    std::string owner;
+    int area = 0;
+    std::string label;
+    std::vector<int> npcs;           // only these residents (npc ids as game.npc.talk gives them); empty: all
+    std::vector<int> except_npcs;    // never these
+    std::vector<int> prompts;        // only talks whose menu (EdEventInfo.talk_select_prompt) is one of these; empty: all
+    std::vector<int> except_prompts; // never these (-1: a plain greeting; 1-4: the shop and storage menus)
+    bool only_while_toan = false;    // not while an ally walks
+};
+std::vector<TalkOption> g_talk_options;
+bool g_talk_option_provider_registered = false;
+
+struct TownMenuRule {
+    std::string owner;
+    bool allow = false;
+    std::vector<int> block_areas;       // MapNo (world.get().map_no) values where the Allies page does not switch
+    bool reset_on_map_change = false;   // the walking character goes back to Toan whenever a map loads
+};
+TownMenuRule g_town_menu_rule;
+
+enum class DoorRule { Open, Complete, CompleteOrParts, Blocked };
+struct TownAllyRules {
+    std::string owner;
+    bool set = false;
+    bool stairs = true;
+    bool event_points = true;
+    bool fishing = true;
+    DoorRule house_doors = DoorRule::Open;
+    float xiao_fp_height = 0.0f; // 0: the game's
+    bool fade_events = true;     // the walk's queued events (a finished house's event, a script's fade-out event)
+    std::vector<int> skip_event_init_maps; // MapNo values whose map-part event points are not made while an ally walks
+    struct EventBlock {
+        int map = -1;
+        std::string interior; // empty: anywhere in the map, inside or out
+        bool outside_only = false;
+        int program = -1;     // -1: every event program
+        int flag = -1;        // story flag the block depends on, -1 none
+        bool flag_value = true;
+    };
+    std::vector<EventBlock> event_blocks;
+};
+TownAllyRules g_town_ally_rules;
+
+struct ClockAreas {
+    std::set<int> areas;
+    bool fixed_lighting = false;
+    bool full_bgm = false;
+    float light_time = 0.0f;
+};
+std::map<std::string, ClockAreas, std::less<>> g_clock_areas; // owner -> areas
+float g_bgm_silent_end = 11.0f;
+std::string g_bgm_silent_owner;
+float g_fish_bite_distance = 1.0f;
+std::string g_fish_bite_owner;
+
+struct FishWeights {
+    std::string owner;
+    double multiplier = 1.0;
+    std::set<int> except;
+};
+FishWeights g_fish_weights;
+std::map<std::string, std::set<int>, std::less<>> g_fish_visible_areas; // owner -> areas
+
+bool ReadIntArray(const Json &value, int minimum, int maximum, std::vector<int> &out) {
+    if (!value.is_array() || value.size() > 64) return false;
+    for (const Json &item : value) {
+        if (!item.is_number_integer()) return false;
+        const int number = item.get<int>();
+        if (number < minimum || number > maximum) return false;
+        out.push_back(number);
+    }
+    return true;
+}
+
+bool OnlyFields(const Json &object, std::initializer_list<const char *> allowed) {
+    for (auto field = object.begin(); field != object.end(); ++field) {
+        if (std::ranges::none_of(allowed, [&](const char *name) { return field.key() == name; })) return false;
+    }
+    return true;
+}
+
+// characters.talk_override({area, npc, text, once?}): the words a town resident says at the next talk (and after, until
+// replaced or cleared, unless once). npc is the id game.npc.talk gives, or the model stem; empty text clears. Issued from
+// the game.npc.talk handler it applies to the talk in progress.
+ApiCallResult TalkOverrideSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
+        !OnlyFields(args[0], {"area", "npc", "text", "once"})) {
+        return Invalid("characters.talk_override expects {area, npc, text, once?}");
+    }
+    const Json &request = args[0];
+    int area = -1;
+    if (!ReadBoundedInt(request, "area", 0, 99, area)) return Invalid("area must be a map number from 0 through 99");
+    const auto npc = request.find("npc");
+    if (npc == request.end() || !(npc->is_number_integer() || (npc->is_string() && !npc->get_ref<const std::string &>().empty() &&
+                                                                npc->get_ref<const std::string &>().size() <= 31))) {
+        return Invalid("npc must be the resident's id (a whole number) or their model stem");
+    }
+    const auto text = request.find("text");
+    if (text == request.end() || !text->is_string() || text->get_ref<const std::string &>().size() > 2048) {
+        return Invalid("text must be a string of at most 2048 bytes (an empty one clears)");
+    }
+    bool once = false;
+    if (const auto once_it = request.find("once"); once_it != request.end()) {
+        if (!once_it->is_boolean()) return Invalid("once must be a boolean");
+        once = once_it->get<bool>();
+    }
+    const std::string key = npc->is_string() ? npc->get<std::string>() : std::to_string(npc->get<long long>());
+    const std::pair<int, std::string> slot{area, key};
+    const auto existing = g_talk_overrides.find(slot);
+    if (existing != g_talk_overrides.end() && existing->second.owner != mod_id) {
+        return Failed("another mod (" + existing->second.owner + ") already sets that resident's words");
+    }
+    const std::string &words = text->get_ref<const std::string &>();
+    if (words.empty()) {
+        g_talk_overrides.erase(slot);
+        g_pending_talk_override_set = false;
+        return {ApiCallStatus::Ok, {{"area", area}, {"npc", *npc}, {"cleared", true}}, {}};
+    }
+    g_talk_overrides[slot] = TalkOverride{std::string(mod_id), words, once};
+    // A talk in progress (the handler of game.npc.talk asking) takes it at once.
+    if (g_talk_now.active && g_talk_now.area == area &&
+        (key == std::to_string(g_talk_now.npc) || key == g_talk_now.name)) {
+        g_pending_talk_override = words;
+        g_pending_talk_override_set = true;
+        if (once) g_talk_overrides.erase(slot);
+    }
+    return {ApiCallStatus::Ok, {{"area", area}, {"npc", *npc}, {"cleared", false}}, {}};
+}
+
+// characters.talk_option_add({area, label}): a choice on the menu of every resident of the area; choosing it publishes
+// game.npc.option {area, npc, option = label}, and what a characters.talk_override from its handler says is shown.
+void RegisterTalkOptionProvider();
+
+ApiCallResult TalkOptionAdd(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
+        !OnlyFields(args[0], {"area", "label", "npcs", "except_npcs", "prompts", "except_prompts", "only_while_toan"})) {
+        return Invalid("characters.talk_option_add expects {area, label, npcs?, except_npcs?, prompts?, except_prompts?, only_while_toan?}");
+    }
+    const Json &request = args[0];
+    int area = -1;
+    if (!ReadBoundedInt(request, "area", 0, 99, area)) return Invalid("area must be a map number from 0 through 99");
+    const auto label = request.find("label");
+    if (label == request.end() || !label->is_string() || label->get_ref<const std::string &>().empty() ||
+        label->get_ref<const std::string &>().size() > 60) {
+        return Invalid("label must be a string of 1-60 bytes");
+    }
+    const std::string &text = label->get_ref<const std::string &>();
+    TalkOption added{std::string(mod_id), area, text, {}, {}, {}, {}, false};
+    for (auto [key, list, low, high] : {std::tuple{"npcs", &added.npcs, 0, 65535}, std::tuple{"except_npcs", &added.except_npcs, 0, 65535},
+                                        std::tuple{"prompts", &added.prompts, -1, 8}, std::tuple{"except_prompts", &added.except_prompts, -1, 8}}) {
+        if (request.contains(key) && !ReadIntArray(request[key], low, high, *list)) {
+            return Invalid(std::string(key) + " must be a list of up to 64 whole numbers");
+        }
+    }
+    if (request.contains("only_while_toan")) {
+        if (!request["only_while_toan"].is_boolean()) return Invalid("only_while_toan must be a boolean");
+        added.only_while_toan = request["only_while_toan"].get<bool>();
+    }
+    // The same owner, area and label again replaces the selectors.
+    const auto same = std::ranges::find_if(g_talk_options, [&](const TalkOption &option) {
+        return option.owner == mod_id && option.area == area && option.label == text;
+    });
+    const bool known = same != g_talk_options.end();
+    if (known) *same = std::move(added);
+    else g_talk_options.push_back(std::move(added));
+    RegisterTalkOptionProvider();
+    return {ApiCallStatus::Ok, {{"area", area}, {"label", text}, {"added", !known}}, {}};
+}
+
+void RegisterTalkOptionProvider() {
+    if (g_talk_option_provider_registered) return;
+    g_talk_option_provider_registered = true;
+    dialog::RegisterOptionProvider([](const dialog::NpcContext &ctx, std::vector<dialog::ChoiceItem> &out) {
+        if (g_talk_options.empty() || ctx.npc_id < 0 || ctx.npc_id >= 16) return;
+        const int area = ctx.map_no;
+        const std::string name = EdEventInfo.villagers[ctx.npc_id].name;
+        const int npc = TownNpcKey(area, name.c_str(), ctx.npc_id);
+        for (const TalkOption &option : g_talk_options) {
+            if (option.area != area) continue;
+            const auto listed = [](const std::vector<int> &list, int value) { return std::ranges::find(list, value) != list.end(); };
+            if (!option.npcs.empty() && !listed(option.npcs, npc)) continue;
+            if (listed(option.except_npcs, npc)) continue;
+            const int prompt = EdEventInfo.talk_select_prompt;
+            if (!option.prompts.empty() && !listed(option.prompts, prompt)) continue;
+            if (listed(option.except_prompts, prompt)) continue;
+            if (option.only_while_toan && AllyWalking()) continue;
+            dialog::ChoiceItem item;
+            item.id = "moonmod." + option.owner + "." + option.label;
+            item.fallback_label = option.label;
+            item.color = dialog::ChoiceColor::Cyan;
+            item.on_select = [area, npc, name, label = option.label](dialog::ISessionController &session) {
+                // The words a resident's own talk would show are put aside: only what the handler sets answers this.
+                const std::pair<int, std::string> by_id{area, std::to_string(npc)};
+                const std::pair<int, std::string> by_name{area, name};
+                std::vector<std::pair<std::pair<int, std::string>, TalkOverride>> aside;
+                for (const auto &slot : {by_id, by_name}) {
+                    if (const auto found = g_talk_overrides.find(slot); found != g_talk_overrides.end()) {
+                        aside.emplace_back(slot, found->second);
+                        g_talk_overrides.erase(found);
+                    }
+                }
+                g_pending_talk_override_set = false;
+                g_talk_now = {true, area, npc, name};
+                SharedRuntime().Publish("game.npc.option", {{"area", area}, {"npc", npc}, {"option", label}, {"name", name},
+                                                            {"talker", TownTalkerJson()}, {"frame", SharedRuntime().Frame()}});
+                g_talk_now.active = false;
+                std::string reply;
+                if (g_pending_talk_override_set) reply = g_pending_talk_override;
+                g_pending_talk_override_set = false;
+                for (const auto &[slot, value] : aside) {
+                    if (!g_talk_overrides.contains(slot) && !value.once) g_talk_overrides[slot] = value;
+                }
+                if (reply.empty()) {
+                    session.Close();
+                } else {
+                    session.PushClosingMessage(reply);
+                }
+            };
+            out.push_back(std::move(item));
+        }
+    });
+}
+
+// party.town_menu_rule_set({allow, block_areas?}): the Allies page in town switches the walking character.
+ApiCallResult TownMenuRuleSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"allow", "block_areas", "reset_on_map_change"})) {
+        return Invalid("party.town_menu_rule_set expects {allow, block_areas?, reset_on_map_change?}");
+    }
+    const Json &request = args[0];
+    if (!request.contains("allow") || !request["allow"].is_boolean()) return Invalid("allow must be a boolean");
+    TownMenuRule rule;
+    rule.owner = std::string(mod_id);
+    rule.allow = request["allow"].get<bool>();
+    if (request.contains("reset_on_map_change")) {
+        if (!request["reset_on_map_change"].is_boolean()) return Invalid("reset_on_map_change must be a boolean");
+        rule.reset_on_map_change = request["reset_on_map_change"].get<bool>();
+    }
+    if (request.contains("block_areas") && !ReadIntArray(request["block_areas"], 0, 99, rule.block_areas)) {
+        return Invalid("block_areas must be a list of up to 64 map numbers from 0 through 99");
+    }
+    if (!g_town_menu_rule.owner.empty() && g_town_menu_rule.owner != mod_id && g_town_menu_rule.allow) {
+        return Failed("another mod (" + g_town_menu_rule.owner + ") already sets the town Allies menu rule");
+    }
+    g_town_menu_rule = rule.allow ? std::move(rule) : TownMenuRule{};
+    return {ApiCallStatus::Ok, {{"allow", g_town_menu_rule.allow}, {"block_areas", g_town_menu_rule.block_areas}}, {}};
+}
+
+// party.town_ally_rules_set({stairs?, event_points?, fishing?, house_doors?, xiao_fp_height?}): rules while a character
+// other than Toan walks in town. A field left out is the game's own; {} takes the rules back.
+ApiCallResult TownAllyRulesSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
+        !OnlyFields(args[0], {"stairs", "event_points", "fishing", "house_doors", "xiao_fp_height", "fade_events", "skip_event_init_maps", "event_blocks"})) {
+        return Invalid("party.town_ally_rules_set expects {stairs?, event_points?, fishing?, house_doors?, xiao_fp_height?, fade_events?, skip_event_init_maps?, event_blocks?}");
+    }
+    const Json &request = args[0];
+    TownAllyRules rules;
+    rules.owner = std::string(mod_id);
+    if (request.contains("fade_events")) {
+        if (!request["fade_events"].is_boolean()) return Invalid("fade_events must be a boolean");
+        rules.fade_events = request["fade_events"].get<bool>();
+    }
+    if (request.contains("skip_event_init_maps") && !ReadIntArray(request["skip_event_init_maps"], 0, 99, rules.skip_event_init_maps)) {
+        return Invalid("skip_event_init_maps must be a list of up to 64 map numbers from 0 through 99");
+    }
+    if (request.contains("event_blocks")) {
+        const Json &blocks = request["event_blocks"];
+        if (!blocks.is_array() || blocks.size() > 64) return Invalid("event_blocks must be a list of up to 64 blocks");
+        for (const Json &entry : blocks) {
+            if (!entry.is_object() || !OnlyFields(entry, {"map", "interior", "outside", "program", "flag", "flag_value"})) {
+                return Invalid("an event block is {map, interior?, outside?, program?, flag?, flag_value?}");
+            }
+            TownAllyRules::EventBlock block;
+            if (!ReadBoundedInt(entry, "map", 0, 99, block.map)) return Invalid("an event block's map must be a map number from 0 through 99");
+            if (entry.contains("interior")) {
+                if (!entry["interior"].is_string() || entry["interior"].get_ref<const std::string &>().size() > 31) return Invalid("interior must be an interior map name");
+                block.interior = entry["interior"].get<std::string>();
+            }
+            if (entry.contains("outside")) {
+                if (!entry["outside"].is_boolean()) return Invalid("outside must be a boolean");
+                block.outside_only = entry["outside"].get<bool>();
+            }
+            if (entry.contains("program") && !ReadBoundedInt(entry, "program", 1, 0xFFFF, block.program)) return Invalid("program must be an event program number");
+            if (entry.contains("flag") && !ReadBoundedInt(entry, "flag", 0, 8191, block.flag)) return Invalid("flag must be a story flag id from 0 through 8191");
+            if (entry.contains("flag_value")) {
+                if (!entry["flag_value"].is_boolean()) return Invalid("flag_value must be a boolean");
+                block.flag_value = entry["flag_value"].get<bool>();
+            }
+            rules.event_blocks.push_back(std::move(block));
+        }
+    }
+    for (const char *key : {"stairs", "event_points", "fishing"}) {
+        if (request.contains(key) && !request[key].is_boolean()) return Invalid(std::string(key) + " must be a boolean");
+    }
+    rules.stairs = request.value("stairs", true);
+    rules.event_points = request.value("event_points", true);
+    rules.fishing = request.value("fishing", true);
+    if (request.contains("house_doors")) {
+        const Json &doors = request["house_doors"];
+        const std::string value = doors.is_string() ? doors.get<std::string>() : std::string();
+        if (value == "open") rules.house_doors = DoorRule::Open;
+        else if (value == "complete") rules.house_doors = DoorRule::Complete;
+        else if (value == "complete_or_parts") rules.house_doors = DoorRule::CompleteOrParts;
+        else if (value == "blocked") rules.house_doors = DoorRule::Blocked;
+        else return Invalid("house_doors must be open, complete, complete_or_parts or blocked");
+    }
+    if (request.contains("xiao_fp_height")) {
+        if (!request["xiao_fp_height"].is_number()) return Invalid("xiao_fp_height must be a number");
+        const double height = request["xiao_fp_height"].get<double>();
+        if (!std::isfinite(height) || height < 1.0 || height > 100.0) return Invalid("xiao_fp_height must be from 1 through 100");
+        rules.xiao_fp_height = static_cast<float>(height);
+    }
+    rules.set = !request.empty();
+    if (!g_town_ally_rules.owner.empty() && g_town_ally_rules.owner != mod_id && g_town_ally_rules.set) {
+        return Failed("another mod (" + g_town_ally_rules.owner + ") already sets the town ally rules");
+    }
+    g_town_ally_rules = rules.set ? std::move(rules) : TownAllyRules{};
+    return {ApiCallStatus::Ok, {{"set", g_town_ally_rules.set}}, {}};
+}
+
+// world.clock_areas_set({areas}): the town clock runs in these map numbers too (the map's TIME_STOP is skipped).
+ApiCallResult ClockAreasSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
+        !OnlyFields(args[0], {"areas", "fixed_lighting", "light_time", "full_bgm"}) || !args[0].contains("areas")) {
+        return Invalid("world.clock_areas_set expects {areas = {MapNo values}, fixed_lighting?, light_time?, full_bgm?}");
+    }
+    std::vector<int> areas;
+    if (!ReadIntArray(args[0]["areas"], 0, 99, areas)) return Invalid("areas must be a list of up to 64 map numbers (MapNo) from 0 through 99");
+    ClockAreas entry;
+    entry.areas = std::set<int>(areas.begin(), areas.end());
+    for (const char *key : {"fixed_lighting", "full_bgm"}) {
+        if (args[0].contains(key) && !args[0][key].is_boolean()) return Invalid(std::string(key) + " must be a boolean");
+    }
+    entry.fixed_lighting = args[0].value("fixed_lighting", false);
+    entry.full_bgm = args[0].value("full_bgm", false);
+    if (args[0].contains("light_time")) {
+        if (!args[0]["light_time"].is_number()) return Invalid("light_time must be a number from 0 up to 12");
+        const double light = args[0]["light_time"].get<double>();
+        if (!std::isfinite(light) || light < 0.0 || light >= 12.0) return Invalid("light_time must be a number from 0 up to 12");
+        entry.light_time = static_cast<float>(light);
+    }
+    if (areas.empty()) g_clock_areas.erase(std::string(mod_id));
+    else g_clock_areas[std::string(mod_id)] = std::move(entry);
+    // The area walked now starts its clock at once.
+    if (InTownScene() && EditMapInfo != nullptr && EditMapInfo->time_stop != 0 &&
+        std::ranges::any_of(g_clock_areas, [](const auto &e) { return e.second.areas.contains(MapNo); })) {
+        EditMapInfo->time_stop = 0;
+    }
+    return {ApiCallStatus::Ok, {{"areas", areas}}, {}};
+}
+
+// fishing.points_add({amount}): Fishing Points through the game's own wallet (0-9999).
+ApiCallResult FishingPointsAdd(const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"amount"})) {
+        return Invalid("fishing.points_add expects {amount}");
+    }
+    int amount = 0;
+    if (!ReadBoundedInt(args[0], "amount", -9999, 9999, amount)) return Invalid("amount must be a whole number from -9999 through 9999");
+    if (SaveData == nullptr) return Failed("the game has no active save data");
+    SaveData->AddFishingPoint(amount);
+    return {ApiCallStatus::Ok, {{"points", SaveData->GetFishingPoint()}}, {}};
+}
+
+// fishing.weights_set({multiplier, except?}): what every landed fish is worth in Fishing Points, but the fish kinds in
+// except (the Mardan and Baron Garayan, 5 and 17, in Enhanced). 1 gives them back.
+ApiCallResult FishingWeightsSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"multiplier", "except"})) {
+        return Invalid("fishing.weights_set expects {multiplier, except?}");
+    }
+    const Json &request = args[0];
+    if (!request.contains("multiplier") || !request["multiplier"].is_number()) return Invalid("multiplier must be a number");
+    const double multiplier = request["multiplier"].get<double>();
+    if (!std::isfinite(multiplier) || multiplier < 0.0 || multiplier > 100.0) return Invalid("multiplier must be from 0 through 100");
+    std::vector<int> except;
+    if (request.contains("except") && !ReadIntArray(request["except"], 0, 63, except)) {
+        return Invalid("except must be a list of fish kinds from 0 through 63");
+    }
+    if (!g_fish_weights.owner.empty() && g_fish_weights.owner != mod_id && g_fish_weights.multiplier != 1.0) {
+        return Failed("another mod (" + g_fish_weights.owner + ") already sets the fish weights");
+    }
+    g_fish_weights = multiplier == 1.0 ? FishWeights{} : FishWeights{std::string(mod_id), multiplier, std::set<int>(except.begin(), except.end())};
+    return {ApiCallStatus::Ok, {{"multiplier", multiplier}, {"except", except}}, {}};
+}
+
+// fishing.visible_set({area, visible}): the fish of this map's water show above it (the Queens Sea hides them).
+ApiCallResult FishingVisibleSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"area", "visible"})) {
+        return Invalid("fishing.visible_set expects {area, visible}");
+    }
+    int area = -1;
+    if (!ReadBoundedInt(args[0], "area", 0, 99, area)) return Invalid("area must be a map number from 0 through 99");
+    if (!args[0].contains("visible") || !args[0]["visible"].is_boolean()) return Invalid("visible must be a boolean");
+    if (args[0]["visible"].get<bool>()) g_fish_visible_areas[std::string(mod_id)].insert(area);
+    else if (const auto owned = g_fish_visible_areas.find(mod_id); owned != g_fish_visible_areas.end()) owned->second.erase(area);
+    return {ApiCallStatus::Ok, {{"area", area}, {"visible", args[0]["visible"]}}, {}};
+}
+
+// world.town_bgm_silent_end_set({hour}): the hour the town music's silent window (4 to 11 in retail) ends, 4 through 12.
+ApiCallResult TownBgmSilentEndSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"hour"}) || !args[0].contains("hour") ||
+        !args[0]["hour"].is_number()) {
+        return Invalid("world.town_bgm_silent_end_set expects {hour}");
+    }
+    const double hour = args[0]["hour"].get<double>();
+    if (!std::isfinite(hour) || hour < 4.0 || hour > 12.0) return Invalid("hour must be from 4 through 12");
+    if (!g_bgm_silent_owner.empty() && g_bgm_silent_owner != mod_id && g_bgm_silent_end != 11.0f) {
+        return Failed("another mod (" + g_bgm_silent_owner + ") already sets the town music hour");
+    }
+    g_bgm_silent_end = static_cast<float>(hour);
+    g_bgm_silent_owner = g_bgm_silent_end == 11.0f ? std::string() : std::string(mod_id);
+    return {ApiCallStatus::Ok, {{"hour", g_bgm_silent_end}}, {}};
+}
+
+// fishing.bite_distance_set({distance}): how near a fish must be to eat the bait (retail 1.0).
+ApiCallResult FishingBiteDistanceSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"distance"}) || !args[0].contains("distance") ||
+        !args[0]["distance"].is_number()) {
+        return Invalid("fishing.bite_distance_set expects {distance}");
+    }
+    const double distance = args[0]["distance"].get<double>();
+    if (!std::isfinite(distance) || distance < 0.25 || distance > 8.0) return Invalid("distance must be from 0.25 through 8");
+    if (!g_fish_bite_owner.empty() && g_fish_bite_owner != mod_id && g_fish_bite_distance != 1.0f) {
+        return Failed("another mod (" + g_fish_bite_owner + ") already sets the bite distance");
+    }
+    g_fish_bite_distance = static_cast<float>(distance);
+    g_fish_bite_owner = g_fish_bite_distance == 1.0f ? std::string() : std::string(mod_id);
+    return {ApiCallStatus::Ok, {{"distance", g_fish_bite_distance}}, {}};
+}
+
+void UnloadTownOps(std::string_view mod_id) {
+    if (mod_id.empty() || g_bgm_silent_owner == mod_id) { g_bgm_silent_end = 11.0f; g_bgm_silent_owner.clear(); }
+    if (mod_id.empty() || g_fish_bite_owner == mod_id) { g_fish_bite_distance = 1.0f; g_fish_bite_owner.clear(); }
+    const bool all = mod_id.empty();
+    if (all) g_talk_option_provider_registered = false; // the test's dialog framework starts empty
+    std::erase_if(g_talk_overrides, [&](const auto &entry) { return all || entry.second.owner == mod_id; });
+    std::erase_if(g_talk_options, [&](const TalkOption &option) { return all || option.owner == mod_id; });
+    if (all || g_town_menu_rule.owner == mod_id) g_town_menu_rule = {};
+    if (all || g_town_ally_rules.owner == mod_id) g_town_ally_rules = {};
+    if (all || g_fish_weights.owner == mod_id) g_fish_weights = {};
+    if (all) {
+        g_clock_areas.clear();
+        g_fish_visible_areas.clear();
+    } else {
+        g_clock_areas.erase(std::string(mod_id));
+        g_fish_visible_areas.erase(std::string(mod_id));
+    }
+    g_pending_talk_override_set = false;
+}
+
+bool AllyWalking() { return mode == GAME_MODE_EDIT && g_town_loaded_character != CHARA_TOAN; }
 
 // characters.register_playable: a playable character past the game's six (playable_chara.hpp), e.g. the Gauntlet's
 // Opar. He takes the next index (6, 7, ...) and keeps it; a mod that registers the same id again updates him.
@@ -2308,7 +2864,7 @@ bool TownCharacterAvailable(int character_id) {
 
 ApiCallResult GetTownActivePartyMember(const Json &args) {
     if (!args.is_array() || !args.empty()) return Invalid("party.town_active takes no arguments");
-    if (mode != GAME_MODE_EDIT || MapNo < 0 || MapNo >= TOWN_COUNT) {
+    if (!InTownScene()) {
         return Failed("town character selection requires an active town scene");
     }
     if (!TownCharacterAvailable(g_town_character)) g_town_character = CHARA_TOAN;
@@ -2324,7 +2880,7 @@ ApiCallResult SetTownActivePartyMember(const Json &args) {
     if (!ReadCharacterId(args[0], target_id)) {
         return Invalid("id must name a Chronicle playable character: toan, xiao, goro, ruby, ungaga, osmond, or a registered one");
     }
-    if (mode != GAME_MODE_EDIT || GameMode != ED_MODE_WALK || MapNo < 0 || MapNo >= TOWN_COUNT) {
+    if (!InTownScene() || GameMode != ED_MODE_WALK) {
         return Failed("town character selection requires an active town scene");
     }
     if (!TownCharacterAvailable(target_id)) return Failed("the selected character has not joined the native party");
@@ -2806,7 +3362,8 @@ ApiCallResult GetWorld(const Json &args) {
     const bool in_dungeon = mode == GAME_MODE_DUNGEON;
     const ModLocation *active_location = mode == GAME_MODE_EDIT ? FindModLocationByMapId(MapNo) : nullptr;
     const bool valid_area_id = area_id >= 0 && area_id <= 6;
-    if (!valid_area_id && active_location == nullptr) {
+    // A new game before its first dungeon has no current dungeon index (-1): the town is walked, area_id is null.
+    if (!valid_area_id && active_location == nullptr && area_id != -1) {
         return Failed("the saved world area id is out of range");
     }
     const float native_time = SaveData->GetNowTime();
@@ -2816,7 +3373,7 @@ ApiCallResult GetWorld(const Json &args) {
     Json result = { {"context", in_dungeon ? "dungeon" : active_location != nullptr ? "location" : "georama"},
                     {"day", SaveData->GetDay()},
                     {"area_id", valid_area_id ? Json(area_id) : Json(nullptr)},
-                    {"map_id", in_dungeon ? selectMapNo : active_location != nullptr ? MapNo : area_id},
+                    {"map_id", in_dungeon ? selectMapNo : active_location != nullptr || !valid_area_id ? MapNo : area_id},
                     {"sub_map_id", nullptr},
                     {"location_id", active_location == nullptr ? Json(nullptr) : Json(ChronicleModLocationStableId(*active_location))},
                     {"dungeon_id", in_dungeon ? Json(selectMapNo) : Json(nullptr)},
@@ -13477,6 +14034,17 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
     if (operation.path == "animations.play") return PlayAnimation(mod_id, args);
     if (operation.path == "animations.stop") return StopAnimation(mod_id, args);
     if (operation.path == "characters.register") return RegisterCharacter(mod_id, args);
+    if (operation.path == "characters.villager_chat") return VillagerChat(mod_id, args);
+    if (operation.path == "characters.talk_override") return TalkOverrideSet(mod_id, args);
+    if (operation.path == "characters.talk_option_add") return TalkOptionAdd(mod_id, args);
+    if (operation.path == "party.town_menu_rule_set") return TownMenuRuleSet(mod_id, args);
+    if (operation.path == "party.town_ally_rules_set") return TownAllyRulesSet(mod_id, args);
+    if (operation.path == "world.clock_areas_set") return ClockAreasSet(mod_id, args);
+    if (operation.path == "fishing.points_add") return FishingPointsAdd(args);
+    if (operation.path == "fishing.weights_set" || operation.path == "fishing.points_multiplier_set") return FishingWeightsSet(mod_id, args);
+    if (operation.path == "fishing.bite_distance_set") return FishingBiteDistanceSet(mod_id, args);
+    if (operation.path == "world.town_bgm_silent_end_set") return TownBgmSilentEndSet(mod_id, args);
+    if (operation.path == "fishing.visible_set") return FishingVisibleSet(mod_id, args);
     if (operation.path == "characters.register_playable") return RegisterPlayable(mod_id, args);
     if (operation.path == "models.register") return RegisterModel(mod_id, args);
     if (operation.path == "models.unregister") return UnregisterModel(mod_id, args);
@@ -14331,6 +14899,10 @@ void ChronicleTownLoaded(int map_no) {
 }
 
 void LoadChronicleTownCharacter() {
+    // party.town_menu_rule_set reset_on_map_change: each map loaded starts with Toan walking, as Enhanced does.
+    static int s_last_map = -1;
+    if (g_town_menu_rule.allow && g_town_menu_rule.reset_on_map_change && s_last_map != MapNo) g_town_character = CHARA_TOAN;
+    s_last_map = MapNo;
     if (!TownCharacterAvailable(g_town_character)) g_town_character = CHARA_TOAN;
     static const char *const packs[6] = {
         "chara/c01d.chr", "dun/mainchara/c04b.chr", "dun/mainchara/c06b.chr",
@@ -14344,7 +14916,7 @@ void LoadChronicleTownCharacter() {
 
 void ApplyChronicleTownPartySwitch() {
     if (!g_town_character_reload || mode != GAME_MODE_EDIT || GameMode != ED_MODE_WALK ||
-        MapNo < 0 || MapNo >= TOWN_COUNT || Chara == nullptr || pEditGround == nullptr) return;
+        MapNo < 0 || MapNo >= DUNGEON_MAP_BASE || Chara == nullptr || pEditGround == nullptr) return;
     if (!TownCharacterAvailable(g_town_character)) g_town_character = CHARA_TOAN;
     float position[4] = {}, rotation[4] = {};
     Chara->GetPosition(position);
@@ -17249,6 +17821,11 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
                              "georama.town_export", "georama.town_import", "world.enter_map"}) {
         config.api_capabilities.push_back({path, true, {}});
     }
+    for (const char *path : {"characters.villager_chat", "characters.talk_override", "characters.talk_option_add", "party.town_menu_rule_set",
+                             "party.town_ally_rules_set", "world.clock_areas_set", "fishing.points_add", "fishing.weights_set",
+                             "fishing.visible_set", "fishing.points_multiplier_set", "fishing.bite_distance_set", "world.town_bgm_silent_end_set"}) {
+        config.api_capabilities.push_back({path, true, {}});
+    }
     config.api_resource_override_removal_guard = ChronicleModelOverrideRemovalGuard;
     SetRetailAudio({[](int se_no, int volume) { SndSePlay(se_no, volume, 0); },
                     [](int set_no, int track_no) {
@@ -17277,6 +17854,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
         UnloadChronicleAnimations(mod_id);
         UnloadModText(mod_id);
         UnloadModNpcs(mod_id);
+        UnloadTownOps(mod_id);
         g_combat_damage_formulas.RemoveOwner(mod_id);
         g_player_damage_formulas.RemoveOwner(mod_id);
         RestoreWeaponDefinitionsByOwner(mod_id);
@@ -17439,13 +18017,169 @@ void ResetChronicleWeaponsForTests() {
 void ChronicleModVillagerTalked(int index) {
     const auto npc = std::ranges::find_if(g_mod_npcs, [index](const auto &entry) { return entry.second.index == index; });
     if (npc == g_mod_npcs.end()) return;
-    SharedRuntime().QueueEvent("game.npc.talk", {{"id", npc->second.id}, {"name", npc->second.name},
-                                                 {"town_id", npc->second.town_id}, {"source_mod", npc->second.owner},
-                                                 {"frame", SharedRuntime().Frame()}});
+    // native: the town's own resident (not their stand-in) was talked to; characters.villager_chat gives their own chat.
+    const int resident_slot = npc->second.native ? ChronicleModVillagerNativeSlot(index) : -1;
+    const bool resident = resident_slot >= 0;
+    Json event = {{"id", npc->second.id}, {"name", npc->second.name}, {"town_id", npc->second.town_id},
+                  {"area", npc->second.town_id}, {"source_mod", npc->second.owner}, {"native", resident},
+                  {"talker", TownTalkerJson()}, {"frame", SharedRuntime().Frame()}};
+    if (resident && resident_slot < 10) {
+        const int info_id = EdVillager[resident_slot].villager_id;
+        event["npc"] = TownNpcKey(npc->second.town_id, EdVillagerInfo[resident_slot].name, info_id);
+    }
+    SharedRuntime().QueueEvent("game.npc.talk", event);
 }
+
+// game.npc.talk for a town resident nobody hooked: published at once (before the talk script runs), so a
+// characters.talk_override from a handler is the talk's own. Then what the mod set for them is made ready for the window.
+void ChronicleVillagerTalkStarted(int map_no, int slot, int info_id, const char *name) {
+    g_pending_talk_override_set = false;
+    g_talk_context = {};
+    if (name == nullptr || slot < 0 || slot >= 10) return;
+    if (ChronicleModVillagerInSlot(slot) >= 0) return; // a mod's own villager has its own event
+    g_talk_context = {true, ChronicleModVillagerHookInSlot(slot) < 0, map_no, TownNpcKey(map_no, name, info_id), info_id, name};
+}
+
+void ChronicleVillagerTalkShown() {
+    TalkContext context = std::move(g_talk_context);
+    g_talk_context = {};
+    if (!context.valid) return;
+    if (context.publish) {
+        g_talk_now = {true, context.area, context.npc, context.name};
+        SharedRuntime().Publish("game.npc.talk", {{"area", context.area}, {"npc", context.npc}, {"name", context.name},
+                                                  {"npc_id", context.info_id}, {"talker", TownTalkerJson()}, {"native", true},
+                                                  {"frame", SharedRuntime().Frame()}});
+        g_talk_now.active = false;
+    }
+    for (const std::string &key : {std::to_string(context.npc), context.name}) {
+        const auto found = g_talk_overrides.find({context.area, key});
+        if (found == g_talk_overrides.end()) continue;
+        g_pending_talk_override = found->second.text;
+        g_pending_talk_override_set = true;
+        if (found->second.once) g_talk_overrides.erase(found);
+        break;
+    }
+}
+
+bool ChronicleTakeTalkOverride(std::string &text) {
+    if (!g_pending_talk_override_set) return false;
+    g_pending_talk_override_set = false;
+    text = std::move(g_pending_talk_override);
+    return true;
+}
+
+bool ChronicleTownMenuSelect(int character) {
+    if (!g_town_menu_rule.allow || !InTownScene() || character < CHARA_TOAN || character > CHARA_OSMOND) return false;
+    if (std::ranges::find(g_town_menu_rule.block_areas, MapNo) != g_town_menu_rule.block_areas.end()) return false;
+    if (!TownCharacterAvailable(character)) return false;
+    const int previous = g_town_character;
+    g_town_character = character;
+    g_town_character_reload = character != g_town_loaded_character;
+    if (g_town_character_reload && pEditGround != nullptr) EditSave(); // as Enhanced's menu call-site swap: the town's state and clock are kept
+    SharedRuntime().Publish("game.party.town_menu_select", {{"character", kCharacterIds[character]}, {"previous", kCharacterIds[previous]},
+                                                            {"area", MapNo}, {"frame", SharedRuntime().Frame()}});
+    return true;
+}
+
+bool ChronicleTownAllyAllows(int rule) {
+    if (!g_town_ally_rules.set || !AllyWalking()) return true;
+    return rule == kTownAllyEventPoints ? g_town_ally_rules.event_points : rule == kTownAllyStairs ? g_town_ally_rules.stairs
+           : rule == kTownAllyFadeEvents ? g_town_ally_rules.fade_events : true;
+}
+
+bool ChronicleTownAllyDoorsLimited() {
+    return g_town_ally_rules.set && AllyWalking() && g_town_ally_rules.house_doors != DoorRule::Open;
+}
+
+bool ChronicleTownAllyDoorOpen(bool house_complete, bool parts_complete) {
+    switch (g_town_ally_rules.house_doors) {
+        case DoorRule::Open: return true;
+        case DoorRule::Complete: return house_complete;
+        case DoorRule::CompleteOrParts: return house_complete || parts_complete;
+        case DoorRule::Blocked: return false;
+    }
+    return true;
+}
+
+float ChronicleTownEyeHeight(float retail) {
+    return g_town_ally_rules.set && g_town_ally_rules.xiao_fp_height > 0.0f && mode == GAME_MODE_EDIT &&
+                   g_town_loaded_character == CHARA_XIAO
+               ? g_town_ally_rules.xiao_fp_height
+               : retail;
+}
+
+bool ChronicleFishingStarts() {
+    if (g_town_ally_rules.set && AllyWalking() && !g_town_ally_rules.fishing) {
+        SharedRuntime().Publish("game.fishing.refused", {{"area", MapNo}, {"character", kCharacterIds[g_town_loaded_character]}});
+        return false;
+    }
+    int weapon_id = -1;
+    if (const CDngStatusData *status = CurrentStatus(); status != nullptr) {
+        const int slot = status->equipped_weapon_slot[CHARA_TOAN];
+        if (slot >= 0 && slot < 11) weapon_id = status->chara_weapons[CHARA_TOAN][slot].item_no;
+    }
+    const char *character = g_town_loaded_character >= 0 && g_town_loaded_character < static_cast<int>(kCharacterIds.size())
+                                ? kCharacterIds[g_town_loaded_character]
+                                : "toan";
+    SharedRuntime().Publish("game.fishing.started", {{"area", MapNo}, {"character", character}, {"weapon_id", weapon_id}});
+    return true;
+}
+
+int ChronicleFishPoints(int fish_kind, int points) {
+    if (g_fish_weights.multiplier == 1.0 || g_fish_weights.except.contains(fish_kind)) return points;
+    return static_cast<int>(std::lround(points * g_fish_weights.multiplier));
+}
+
+void ChronicleFishCaught(int fish_kind, float size) {
+    SharedRuntime().Publish("game.fish.caught", {{"fish_id", fish_kind}, {"size", size}, {"area", MapNo}});
+}
+
+bool ChronicleFishVisible(int map_no, int spot) {
+    (void)spot;
+    return std::ranges::any_of(g_fish_visible_areas, [map_no](const auto &entry) { return entry.second.contains(map_no); });
+}
+
+bool ChronicleTownEventBlocked(int program, const char *interior) {
+    if (!g_town_ally_rules.set || !AllyWalking() || g_town_ally_rules.event_blocks.empty()) return false;
+    const std::string_view inside = interior == nullptr ? std::string_view() : std::string_view(interior);
+    for (const TownAllyRules::EventBlock &block : g_town_ally_rules.event_blocks) {
+        if (block.map != MapNo) continue;
+        if (!block.interior.empty() && block.interior != inside) continue;
+        if (block.outside_only && !inside.empty()) continue;
+        if (block.program >= 0 && block.program != program) continue;
+        if (block.flag >= 0 && (SaveData == nullptr || (SaveData->GetGameFlag(block.flag) != 0) != block.flag_value)) continue;
+        return true;
+    }
+    return false;
+}
+
+bool ChronicleTownAllySkipsEventInit(int map_no) {
+    return g_town_ally_rules.set && AllyWalking() && std::ranges::find(g_town_ally_rules.skip_event_init_maps, map_no) != g_town_ally_rules.skip_event_init_maps.end();
+}
+
+float ChronicleClockLightTime(float now_time) {
+    for (const auto &[owner, entry] : g_clock_areas) {
+        if (entry.fixed_lighting && entry.areas.contains(MapNo)) return entry.light_time;
+    }
+    return now_time;
+}
+
+bool ChronicleClockFullBgm(int map_no) {
+    return std::ranges::any_of(g_clock_areas, [map_no](const auto &entry) { return entry.second.full_bgm && entry.second.areas.contains(map_no); });
+}
+
+float ChronicleTownBgmSilentEnd(float retail) { return g_bgm_silent_owner.empty() ? retail : g_bgm_silent_end; }
+float ChronicleFishBiteDistance(float retail) { return g_fish_bite_owner.empty() ? retail : g_fish_bite_distance; }
+
+bool ChronicleClockRunsInArea(int map_no) {
+    return std::ranges::any_of(g_clock_areas, [map_no](const auto &entry) { return entry.second.areas.contains(map_no); });
+}
+
+void SetChronicleTownWalkerForTests(int character) { g_town_loaded_character = character; }
 
 void ResetChronicleCharactersForTests() {
     UnloadModNpcs({});
+    UnloadTownOps({});
     ResetChronicleModVillagersForTests();
     RestoreChronicleModelReplacements();
     g_mod_animations.clear();
