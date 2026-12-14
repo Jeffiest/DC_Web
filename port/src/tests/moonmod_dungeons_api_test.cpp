@@ -1054,7 +1054,7 @@ TEST(MoonModDungeonsApi, LambThresholdGettersReturnRetailUnlessSet) {
 }
 
 // The typed trap-money op and game.constants_set trap_money_multiplier are one storage: the last write wins and an unload
-// removes the owner's.
+// removes the owner's (a single owner here, so the last write wins).
 TEST(MoonModDungeonsApi, CircleFundsUpSharesTheTrapMoneyConstant) {
     ResetDungeons reset_dungeons;
     moonmod::RuntimeConfig config;

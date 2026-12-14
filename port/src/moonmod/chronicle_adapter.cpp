@@ -10538,7 +10538,7 @@ ApiCallResult SetBattleBgmRule(std::string_view owner, const Json &args) {
 // dungeons.funds_circle_multiplier_set: the money circles' arithmetic. up: the money circle adds up * Gilda + 10 (the
 // game: 1.2); down: the loss circle takes down * Gilda (the game: 0.2). {} gives the game's back.
 // MERGED STORAGE: up is the items branch's game.constants_set trap_money_multiplier (the same per-mod entry, written through
-// ChronicleConstantWrite); the last mod to set either trap_money_multiplier or this op wins, and trap_money_multiplier wins
+// ChronicleConstantWrite); when several mods set it, game.constants_set's order rule applies (the mod whose entry was created last wins), and trap_money_multiplier wins
 // over funds_circle_multiplier (ChronicleFundsCircleBonus). down has no constant and stays here.
 std::string g_circle_funds_owner;
 float g_circle_funds_down = 0.2f;

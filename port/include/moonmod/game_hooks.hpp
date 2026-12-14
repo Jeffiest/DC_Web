@@ -375,7 +375,8 @@ float  ChronicleXiaoFpHeight(float retail);                // game.constants_set
 float  ChronicleTownEyeHeight(float retail);               // the town first-person camera's height for the walking character
 // One storage for the shared constants: the typed ops (dungeons.funds_circle_multiplier_set, world.town_bgm_silent_end_set,
 // fishing.bite_distance_set, party.town_ally_rules_set xiao_fp_height) write the same per-mod entry that game.constants_set
-// does; the last mod to set a name wins, and a mod's entries go when it unloads. A nullopt value removes this mod's entry.
+// does. Which mod wins when several set a name is game.constants_set's rule: the mod whose entry was created last (a mod
+// keeps its place in that order while it holds any constant). A mod's entries go when it unloads, and a mod's entries go when it unloads. A nullopt value removes this mod's entry.
 // name: one of the game.constants_set keys; values are validated by the caller's op.
 void   ChronicleConstantWrite(std::string_view owner, std::string_view name, std::optional<double> value);
 int    ChronicleWeaponRuntimeAttack(int chara, int slot, int item_no, int computed); // player.weapon_runtime_set

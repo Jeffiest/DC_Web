@@ -276,6 +276,26 @@ TEST_F(TownOpsFixture, FishingOps) {
     EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteDistance(1.0f), 1.0f);
 }
 
+// The typed town ops and game.constants_set are one storage (the constants): the last mod to write wins.
+TEST_F(TownOpsFixture, TypedOpsShareTheConstantsStorage) {
+    ASSERT_EQ(Call("a", "world.town_bgm_silent_end_set", {{"hour", 9.0}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmStartHour(11.0f), 9.0f);
+    ASSERT_EQ(Call("b", "game.constants_set", {{"town_bgm_start_hour", 7.0}, {"fishing_bite_radius", 3.0}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmSilentEnd(11.0f), 7.0f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteDistance(1.0f), 3.0f);
+    ASSERT_EQ(Call("a", "fishing.bite_distance_set", {{"distance", 2.0}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 3.0f); // b entered the constants after a: b wins while it holds one
+    config.api_owner_unloaded("b");
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 2.0f); // a's typed op still stands
+    ASSERT_EQ(Call("a", "party.town_ally_rules_set", {{"xiao_fp_height", 5.0}}).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleXiaoFpHeight(14.0f), 5.0f);
+    ASSERT_EQ(Call("a", "party.town_ally_rules_set", Json::object()).status, ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleXiaoFpHeight(14.0f), 14.0f);
+    config.api_owner_unloaded("a");
+    EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmStartHour(11.0f), 11.0f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 1.0f);
+}
+
 TEST_F(TownOpsFixture, WorldGetHasANullAreaBeforeTheFirstDungeon) {
     mode = GAME_MODE_EDIT;
     MapNo = 0;
