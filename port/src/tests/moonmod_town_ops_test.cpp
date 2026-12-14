@@ -16,6 +16,8 @@
 namespace dc::game {}
 using namespace dc::game;
 
+namespace dialog = dc::dialog;
+
 namespace {
 
 using moonmod::ApiCallStatus;
