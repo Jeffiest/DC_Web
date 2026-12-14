@@ -2394,6 +2394,35 @@ TEST(MoonModApi, ChronicleSupportsAnswersTrueForTheSaveEvents) {
 }
 
 // One-owner claims: the mod later in load order wins; releasing hands the claim back to the earlier mod, else retail.
+TEST(MoonModApi, ChronicleShopListsTwoShopsTwoModsUnload) {
+    using moonmod::ApiCallStatus;
+    using moonmod::Json;
+    moonmod::ResetChronicleItemsForTests();
+    moonmod::RuntimeConfig config;
+    config.game_id = "chronicle";
+    moonmod::ConfigureChronicleApi(config);
+    auto call = [&](const char *path, std::string_view owner, const Json &args) {
+        return config.api_handler(owner, *moonmod::FindApiOperation(path), args);
+    };
+    moonmod::SetChronicleModLoadOrderForTests({"first", "second"});
+    const s16 retail1 = GetItemShopList(1)[0];
+    const s16 retail2 = GetItemShopList(2)[0];
+    ASSERT_EQ(call("shops.set_items", "first", Json::array({Json{{"shop_no", 1}, {"items", Json::array({81})}},
+                                                           Json{{"shop_no", 2}, {"items", Json::array({84})}}})).status, ApiCallStatus::Ok);
+    ASSERT_EQ(call("shops.set_items", "second", Json::array({Json{{"shop_no", 1}, {"items", Json::array({82})}},
+                                                            Json{{"shop_no", 2}, {"items", Json::array({85})}}})).status, ApiCallStatus::Ok);
+    EXPECT_EQ(GetItemShopList(1)[0], 82);
+    EXPECT_EQ(GetItemShopList(2)[0], 85);
+    config.api_owner_unloaded("second");
+    EXPECT_EQ(GetItemShopList(1)[0], 81);
+    EXPECT_EQ(GetItemShopList(2)[0], 84); // was lost before: only the first shop came back
+    config.api_owner_unloaded("first");
+    EXPECT_EQ(GetItemShopList(1)[0], retail1);
+    EXPECT_EQ(GetItemShopList(2)[0], retail2);
+    moonmod::SetChronicleModLoadOrderForTests({});
+    moonmod::ResetChronicleItemsForTests();
+}
+
 TEST(MoonModApi, ChronicleNativeClaimsLaterModInLoadOrderWins) {
     using moonmod::ApiCallStatus;
     using moonmod::Json;

@@ -14128,26 +14128,25 @@ void RestoreShopOverridesByOwner(std::string_view owner) {
             DropShopBackupIfUnused(shop_no);
         }
     }
-    for (auto it = g_shop_list_owners.begin(); it != g_shop_list_owners.end();) {
-        const int shop_no = it->first;
-        const auto stack = g_shop_list_layers.find(shop_no);
-        const bool holds = stack != g_shop_list_layers.end() &&
-            std::ranges::any_of(stack->second, [owner](const auto &layer) { return layer.owner == owner; });
-        if (!holds && it->second != owner) { ++it; continue; }
-        std::vector<std::pair<int, const std::array<s16, 20> *>> live;
-        ReleaseLayers(g_shop_list_layers, owner, live);
-        if (!live.empty() && live.front().first == shop_no) { // an earlier mod's list comes back
-            if (s16 *list = GetItemShopList(shop_no); list != nullptr) std::copy(live.front().second->begin(), live.front().second->end(), list);
-            it->second = g_shop_list_layers[shop_no].back().owner;
+    {
+        std::vector<std::pair<int, const std::array<s16, 20> *>> live_list;
+        ReleaseLayers(g_shop_list_layers, owner, live_list); // once for every shop
+        std::map<int, const std::array<s16, 20> *> live(live_list.begin(), live_list.end());
+        for (auto it = g_shop_list_owners.begin(); it != g_shop_list_owners.end();) {
+            const int shop_no = it->first;
+            if (const auto next = live.find(shop_no); next != live.end()) { // an earlier mod's list comes back
+                if (s16 *list = GetItemShopList(shop_no); list != nullptr) std::copy(next->second->begin(), next->second->end(), list);
+                it->second = g_shop_list_layers[shop_no].back().owner;
+                AppendShopAdditions(shop_no);
+                ++it;
+                continue;
+            }
+            if (it->second != owner) { ++it; continue; } // a layer below the live one went; the live list stays
+            RestoreShopListFromBackup(shop_no);
+            it = g_shop_list_owners.erase(it);
             AppendShopAdditions(shop_no);
-            ++it;
-            continue;
+            DropShopBackupIfUnused(shop_no);
         }
-        if (it->second != owner) { ++it; continue; } // a layer below the live one went; the live list stays
-        RestoreShopListFromBackup(shop_no);
-        it = g_shop_list_owners.erase(it);
-        AppendShopAdditions(shop_no);
-        DropShopBackupIfUnused(shop_no);
     }
     {
         std::vector<std::pair<int, const ITEM_MONEY_ENTRY *>> live;
