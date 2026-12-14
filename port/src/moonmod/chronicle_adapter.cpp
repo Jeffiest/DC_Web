@@ -2837,8 +2837,9 @@ ApiCallResult GetWorld(const Json &args) {
         // Playing on the floor: false while it loads (its floor and seed aren't settled then), in a menu or a scene.
         result["walking"] = gameTask == GAME_TASK_PLAY && BtGameModeFlag == BT_GAME_MODE_PLAY;
         // MoonFactory: the pause / battle menu or a mod's menu is up; the HUD is drawn (no menu, scene or message hides it).
-        result["paused"] = gameTask == GAME_TASK_PAUSE || (gameTask >= GAME_TASK_MENU_OPEN && gameTask <= GAME_TASK_MENU_CLOSE) ||
-                           gameTask == GAME_TASK_MOD_CHOICE || gameTask == GAME_TASK_MOD_MENU || BattleMenuFlag != 0;
+        result["paused"] = gameTask == GAME_TASK_PAUSE; // the pause screen only
+        result["menu_open"] = (gameTask >= GAME_TASK_MENU_OPEN && gameTask <= GAME_TASK_MENU_CLOSE) ||
+                              gameTask == GAME_TASK_MOD_CHOICE || gameTask == GAME_TASK_MOD_MENU || BattleMenuFlag != 0;
         result["hud_visible"] = gameTask == GAME_TASK_PLAY && BtGameModeFlag == BT_GAME_MODE_PLAY && BattleMenuFlag == 0 && BtEventMode == 0;
     }
     if (mode == GAME_MODE_EDIT && MapNo >= 0) result["map_no"] = MapNo; // the town, house or field the player is in
@@ -4687,14 +4688,24 @@ ApiCallResult SetEntityStats(const Json &args) {
     if (set_vulnerable && !request["vulnerable"].is_boolean()) return Invalid("vulnerable must be true or false");
     const bool requested_vulnerable = set_vulnerable && request["vulnerable"].get<bool>();
     // MoonFactory: item_resist (the share of an item's damage it takes, 0 = immune), gold_drop_chance, anger_frames, poison
-    const bool set_item_resist = request.contains("item_resist"), set_gold_chance = request.contains("gold_drop_chance");
-    const bool set_anger = request.contains("anger_frames"), set_poison = request.contains("poison");
+    bool set_item_resist = request.contains("item_resist"), set_gold_chance = request.contains("gold_drop_chance");
+    bool set_anger = request.contains("anger_frames"), set_poison = request.contains("poison");
     int requested_item_resist = 0, requested_gold_chance = 0, requested_anger = 0;
-    if ((set_item_resist && !ReadBoundedInt(request, "item_resist", 0, 100, requested_item_resist)) ||
-        (set_gold_chance && !ReadBoundedInt(request, "gold_drop_chance", 0, 100, requested_gold_chance)) ||
-        (set_anger && !ReadBoundedInt(request, "anger_frames", 0, 36000, requested_anger)) ||
-        (set_poison && !request["poison"].is_boolean())) {
-        return Invalid("item_resist and gold_drop_chance are 0..100, anger_frames 0..36000, poison true or false");
+    // A bad new field is refused on its own (listed in "refused"); the others in the same call still apply.
+    Json refused = Json::object();
+    if (set_item_resist && !ReadBoundedInt(request, "item_resist", 0, 100, requested_item_resist)) {
+        set_item_resist = false; refused["item_resist"] = "must be 0..100";
+    }
+    if (set_gold_chance && !ReadBoundedInt(request, "gold_drop_chance", 0, 100, requested_gold_chance)) {
+        set_gold_chance = false; refused["gold_drop_chance"] = "must be 0..100";
+    }
+    // anger_timer is the monster's raw word: above 0 it doubles the damage its attacks do, and its script flag bits live in it
+    // too (the champion's 5177344 = 0x4F0000 is such a word), so any non-negative int is taken as it is.
+    if (set_anger && !ReadBoundedInt(request, "anger_frames", 0, 2147483647, requested_anger)) {
+        set_anger = false; refused["anger_frames"] = "must be an integer 0..2147483647 (the raw anger word)";
+    }
+    if (set_poison && !request["poison"].is_boolean()) {
+        set_poison = false; refused["poison"] = "must be true or false";
     }
     int requested_hp = 0, requested_max_hp = 0, requested_defense = 0;
     int requested_exp = 0, requested_money = 0;
@@ -4785,7 +4796,8 @@ ApiCallResult SetEntityStats(const Json &args) {
                            {"damage_scale", g_monster_damage_scales[slot]}, {"hit_reach", g_monster_hit_reach[slot]},
                            {"hit_share", g_monster_hit_share[slot]}, {"vulnerable", g_monster_vulnerable[slot]},
                            {"item_resist", monster.item_damage_rate}, {"gold_drop_chance", monster.money_chance},
-                           {"anger_frames", monster.anger_timer}, {"poison", monster.poison_timer > 0}}}}, {}};
+                           {"anger_frames", monster.anger_timer}, {"poison", monster.poison_timer > 0}}},
+             {"refused", refused}}, {}};
 }
 
 // A boss cast's shared script integers (SET_GLOBAL_INT), through a live member: what a part of the fight would have
@@ -5219,7 +5231,7 @@ ApiCallResult GetCombat(const Json &args) {
     Json enemies = Json::array();
     for (int slot = 0; slot < MONSTOR_SLOT_MAX; ++slot) {
         const MONSTOR &monster = NowMonstorUnit->monster[slot];
-        if (all_slots ? false : (monster.state != 2 || monster.hp <= 0)) continue;
+        if (monster.state != 2 || monster.hp <= 0) continue;
         const std::uint32_t generation = EnsureMonsterHandleGeneration(NowMonstorUnit, slot);
         enemies.push_back({{"id", "chronicle:monster-slot:" + std::to_string(slot)},
                            {"entity_id", MonsterHandleId(slot, generation)},
@@ -5468,7 +5480,7 @@ ApiCallResult QueryEntities(const Json &args) {
     Json entities = Json::array();
     for (int slot = 0; slot < MONSTOR_SLOT_MAX; ++slot) {
         const MONSTOR &monster = NowMonstorUnit->monster[slot];
-        if (monster.state != 2 || monster.hp <= 0) continue;
+        if (all_slots ? (monster.state == -1 || monster.max_hp <= 0) : (monster.state != 2 || monster.hp <= 0)) continue;
         const std::uint32_t generation = EnsureMonsterHandleGeneration(NowMonstorUnit, slot);
         const ChronicleMonsterHandleRecord &record = g_monster_handle_records[slot];
         Json entity = {{"id", "chronicle:monster-slot:" + std::to_string(slot)},

@@ -368,3 +368,51 @@ TEST(MoonModCombatApi, OrbDamageSetChangesOnlyRubysLiveOrbs) {
     mode = previous_mode;
     NowMainEffect = previous;
 }
+
+TEST(MoonModCombatApi, QueryAllListsDormantMonstersAndSetStatsRefusesPerField) {
+    CMonstorUnit *previous_unit = NowMonstorUnit;
+    CSaveData *previous_save = SaveData;
+    const s32 previous_mode = mode, previous_dungeon = selectMapNo;
+    moonmod::ResetChronicleCharactersForTests();
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const moonmod::ApiOperationSpec *query = moonmod::FindApiOperation("entities.query");
+    const moonmod::ApiOperationSpec *stats = moonmod::FindApiOperation("entities.set_stats");
+    ASSERT_NE(query, nullptr);
+    ASSERT_NE(stats, nullptr);
+    auto unit = std::make_unique<CMonstorUnit>();
+    NowMonstorUnit = unit.get();
+    moonmod::ChronicleMonstersCleared(unit.get());
+    unit->monster[0].state = 2; unit->monster[0].hp = 40; unit->monster[0].max_hp = 40; unit->monster[0].revealed = -1;
+    unit->monster[1].state = 1; unit->monster[1].hp = 30; unit->monster[1].max_hp = 30; // dormant
+    unit->alive_count = 2;
+    moonmod::ChronicleMonsterActorCreated(unit.get(), 0);
+    moonmod::ChronicleMonsterActorCreated(unit.get(), 1);
+    auto save = std::make_unique<CSaveData>();
+    save->Initialize();
+    SaveData = save.get();
+    SaveData->GetDngStatus()->cur_georama = 0;
+    selectMapNo = 0;
+    SaveData->GetDngStatus()->cur_floor = 3;
+    mode = GAME_MODE_DUNGEON;
+    const auto run = [&](const moonmod::ApiOperationSpec &op, const moonmod::Json &request) {
+        return config.api_handler("test.query-all", op, moonmod::Json::array({request}));
+    };
+    const moonmod::ApiCallResult awake = run(*query, moonmod::Json::object());
+    ASSERT_EQ(awake.status, moonmod::ApiCallStatus::Ok) << awake.message;
+    EXPECT_EQ(awake.value.at("entities").size(), 1u);
+    const moonmod::ApiCallResult all = run(*query, {{"all", true}});
+    ASSERT_EQ(all.status, moonmod::ApiCallStatus::Ok) << all.message;
+    ASSERT_EQ(all.value.at("entities").size(), 2u);
+    EXPECT_EQ(all.value.at("entities")[0].at("state"), 2);
+    EXPECT_EQ(all.value.at("entities")[1].at("state"), 1);
+    EXPECT_TRUE(all.value.at("entities")[1].contains("player_distance"));
+    // the raw anger word is accepted; a bad field is refused alone and the good one still lands
+    const std::string handle = all.value.at("entities")[1].at("entity_id").get<std::string>();
+    const moonmod::ApiCallResult set = run(*stats, {{"entity", handle}, {"anger_frames", 5177344}, {"item_resist", 500}, {"gold_drop_chance", 40}});
+    ASSERT_EQ(set.status, moonmod::ApiCallStatus::Ok) << set.message;
+    EXPECT_EQ(unit->monster[1].anger_timer, 5177344);
+    EXPECT_EQ(unit->monster[1].money_chance, 40);
+    EXPECT_TRUE(set.value.at("refused").contains("item_resist"));
+    mode = previous_mode; selectMapNo = previous_dungeon; SaveData = previous_save; NowMonstorUnit = previous_unit;
+}
