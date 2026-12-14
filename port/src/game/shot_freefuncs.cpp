@@ -252,6 +252,7 @@ void WaterSplash_Init() {
 }
 
 bool ShrineWaterDry() {
+    if (moonmod::ChronicleFountainHealOff()) return true; // MoonFactory: dungeons.fountain_heal_set
     if (!(DngZoneShrineHeal == 0 && NowDngMap == &MainDungeonMap && DngZoneFloorIs(NowDngMap->map_seed))) return false;
     if (DngZoneFloorHealMask == 0) return true;
     float at[4];
@@ -1060,6 +1061,33 @@ void DrawModNotice(bool native_busy) {
     } else if (image != nullptr) {
         set2DSprite(Vif1Packet, image, CRect_i_(icon_x + 4, icon_mid - 15, 30, 30), CRect_i_(0, 0, 32, 32));
     }
+}
+
+void DrawModMessageBox(bool blocked) {
+    std::string text;
+    if (!moonmod::ChronicleMessageBoxText(text) || blocked) return;
+    moonmod::ChronicleMessageBoxShown();
+    static dc::text::GameText box;
+    static std::string        shown;
+    static bool               configured = false;
+    if (!configured) {
+        configured = true;
+        box.KeepGameRandom(true);
+        game::ClsMes &mes = box.Mes();
+        mes.page_arrow = false;
+        mes.stay_frame = true;
+        mes.char_height = 22;
+        mes.style = MES_EDGE_NONE;
+    }
+    if (text != shown) {
+        shown = text;
+        box.Set(text);
+    }
+    game::ClsMes &mes = box.Mes();
+    mes.text_x = 0x136;
+    mes.text_y = 0x154;
+    mes.auto_pos = MES_POS_BOTTOM_RIGHT;
+    mes.DrawMesWin();
 }
 
 void BtStatusErrDraw(int y) {

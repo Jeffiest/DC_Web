@@ -828,6 +828,7 @@ void DunMoveChara() {
                                                                     sceVu0CopyVector(BtEventInfo.position, box_pos);
                                                                     sceVu0CopyVector(BtEventInfo.direction, box_dir);
                                                                     NowDngMap->events[iventActive].kind = DNG_EVENT_NONE;
+                                                                    moonmod::ChronicleClownAppeared(NowDngMap); // MoonFactory: game.dungeon.clown
                                                                     BtEventInfo.script_no = 0x10;
                                                                     BtEventInfo.ext_memory = false;
                                                                     BtEventInfo.treasure_box = entry_no;

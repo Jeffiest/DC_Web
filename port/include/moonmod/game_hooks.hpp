@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 /**
  * @file
  * The MoonFactory hooks the game's units call (port/src/game), defined by the adapter and its helpers in
@@ -213,6 +215,28 @@ void  ChronicleEventEnded(int program);
 bool  ChronicleBackroomEntranceAsk();
 void  RestoreBackroomKey();
 float ApplyChroniclePlayerDamageFormula(float damage, int character, int weapon_id);
+
+// game.return_to_title: true once, on the frame after a mod asked to go back to the title screen. The main loop leaves
+// the town or dungeon as it does for the pause menu's Quit.
+bool ChronicleTakeReturnToTitle();
+
+// MoonFactory engine ops (combat group): dungeons.fountain_heal_set (the fountain gives no HP), dungeons.bone_door_rule_set
+// (a key-locked shortcut door opens to Square), dungeons.funds_circle_multiplier_set (the money circles' factors; the
+// game's are 1.2 and 0.2).
+bool  ChronicleFountainHealOff();
+bool  ChronicleBoneDoorSquare();
+float ChronicleCircleFundsUp();
+float ChronicleCircleFundsDown();
+// dungeons.clown_rewards_set: replaces the clown's two offers (GetPieroItem) when a mod set them.
+void  ChronicleClownRewards(int *big, int *small);
+// game.dungeon.clown / game.dungeon.left_by_escape / game.player.charge events.
+void  ChronicleClownAppeared(CDungeonMap *map);
+void  ChronicleLeftByEscape(const char *via);
+void  ChroniclePlayerChargeFlash(int level);
+// ui.message_box: true while a mod's message is up (the game's own message hides meanwhile); its text; one frame drawn.
+bool  ChronicleMessageBoxUp();
+bool  ChronicleMessageBoxText(std::string &text);
+void  ChronicleMessageBoxShown();
 
 // The menus and the town.
 bool TakeManagerMenuOpenRequest();

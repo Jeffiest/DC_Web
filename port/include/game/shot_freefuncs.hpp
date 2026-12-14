@@ -134,6 +134,11 @@ void BtStatusErrDraw(int y);
 void DrawModNotice(bool native_busy);
 
 /**
+ * MoonFactory (ui.message_box): draws a mod's message in the dungeon's message window, which replaces the game's own while it shows.
+ */
+void DrawModMessageBox(bool blocked);
+
+/**
  * Draws one item into the reserved slot area: the size-square at (x, y) of page_name copied to (dsax, dsay) of
  * item_name.
  */

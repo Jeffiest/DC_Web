@@ -3002,7 +3002,7 @@ void DunMainDraw() {
     SystemMesStep();
     SystemMesDraw();
 
-    if (DngMessMan.hide_timer <= 0 && DngMessMan.enabled != 0) {
+    if (DngMessMan.hide_timer <= 0 && DngMessMan.enabled != 0 && !moonmod::ChronicleMessageBoxUp()) { // MoonFactory: ui.message_box takes the window
         if (DngMessMan.steev_window == 0) {
             int mes_no = DngMessMan.message;
 
@@ -3052,6 +3052,7 @@ void DunMainDraw() {
         }
     }
 
+    DrawModMessageBox(BtEventMode != 0 || MoonModChoiceUp() || MoonModMenuUp() || MoonModMapUp() || MoonModSkyUp()); // MoonFactory: ui.message_box
     // MoonMod: a mod's notice (ui.notify) in the same window, when the game's own message is not using it.
     DrawModNotice(DngMessMan.hide_timer > 0 || DngMessMan.enabled == 0 || DngMessMan.message != -1 || BtEventMode != 0 ||
                   MoonModChoiceUp() || MoonModMenuUp() || MoonModMapUp() || MoonModSkyUp());
@@ -5285,6 +5286,7 @@ void BattleActionPlay_Ruby(CCharacter *chara, int aimed) {
 
         if (BtActStatus.charge_time >= 58.0f && BtActStatus.charge_time < 58.5f) {
             setUnitAmbientAnime(15.0f, 1.0f, 0.0f, 122.0f, 208.0f);
+            moonmod::ChroniclePlayerChargeFlash(1); // MoonFactory: game.player.charge
         }
 
         if (BtActStatus.action_step != 0) {
@@ -6039,7 +6041,7 @@ int Run_TrapCircle(MAP_TRAP_CIRCLE *trap) {
             se = 0xE1;
             break;
         case TRAP_CIRCLE_MONEY_UP: {
-            had_copy *= 1.2f;
+            had_copy *= moonmod::ChronicleCircleFundsUp(); // MoonFactory: dungeons.funds_circle_multiplier_set (the game: 1.2)
             int added = had_copy + 10;
 
             if (had + added >= 0xFFFF) {
@@ -6068,7 +6070,7 @@ int Run_TrapCircle(MAP_TRAP_CIRCLE *trap) {
             se = 0xE2;
             break;
         case TRAP_CIRCLE_MONEY_DOWN: {
-            had_copy = static_cast<int>(had_copy - 0.2f * had_copy);
+            had_copy = static_cast<int>(had_copy - moonmod::ChronicleCircleFundsDown() * had_copy); // MoonFactory: dungeons.funds_circle_multiplier_set (the game: 0.2)
 
             had_copy = std::max(had_copy, 0);
 

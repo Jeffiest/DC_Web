@@ -9555,6 +9555,7 @@ int MenuMoveKey() {
                                     switch (EscapeDungeonMode()) {
                                         case ESCAPE_DNG_POWDER:
                                             BtlMenuStatusPt->LostItem(ITEM_ESCAPE_POWDER);
+                                            moonmod::ChronicleLeftByEscape("item"); // MoonFactory: game.dungeon.left_by_escape
                                             break;
                                         case ESCAPE_DNG_PAY: {
                                             u16   money = 0;
@@ -9569,9 +9570,11 @@ int MenuMoveKey() {
                                                 status->money += -half;
                                             }
 
+                                            moonmod::ChronicleLeftByEscape("menu"); // MoonFactory: game.dungeon.left_by_escape
                                             break;
                                         }
                                         default:
+                                            moonmod::ChronicleLeftByEscape("menu"); // MoonFactory: game.dungeon.left_by_escape
                                             break;
                                     }
 

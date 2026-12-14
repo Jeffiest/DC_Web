@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 
 #include "dun/gameloop.hpp"
@@ -10,6 +11,7 @@
 #include "moonmod/combat_formula.hpp"
 #include "moonmod/game_hooks.hpp"
 #include "savedata.hpp"
+#include "shot_effect_pack.hpp"
 
 namespace dc::game {}
 using namespace dc::game;
@@ -335,4 +337,34 @@ TEST(MoonModCombatApi, ChargedFilterMatchesOnlyHitsThatKnowTheyWereCharged) {
     // Chronicle: no charged move yet, so a real hit is plain.
     moonmod::ResetChronicleChargedForTests();
     EXPECT_FALSE(moonmod::ChronicleHitIsCharged());
+}
+
+TEST(MoonModCombatApi, OrbDamageSetChangesOnlyRubysLiveOrbs) {
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const moonmod::ApiOperationSpec *op = moonmod::FindApiOperation("combat.orb_damage_set");
+    ASSERT_NE(op, nullptr);
+    const int previous_mode = mode;
+    CSHOT_EFFECT *previous = NowMainEffect;
+    auto effect = std::make_unique<CSHOT_EFFECT>();
+    std::memset(static_cast<void *>(effect.get()), 0, sizeof(CSHOT_EFFECT));
+    effect->slot_count = 8;
+    effect->active[0] = 1; effect->user_id[0] = CHARA_RUBY; effect->damage[0] = 10;
+    effect->active[1] = 1; effect->user_id[1] = CHARA_TOAN;  effect->damage[1] = 10;
+    effect->active[2] = 0; effect->user_id[2] = CHARA_RUBY; effect->damage[2] = 10;
+    NowMainEffect = effect.get();
+    mode = GAME_MODE_DUNGEON;
+    const auto call = [&](const moonmod::Json &request) {
+        return config.api_handler("test.orbs", *op, moonmod::Json::array({request}));
+    };
+    EXPECT_EQ(call({{"damage", -1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"damage", 65536}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    const moonmod::ApiCallResult set = call({{"damage", 777}});
+    ASSERT_EQ(set.status, moonmod::ApiCallStatus::Ok) << set.message;
+    EXPECT_EQ(set.value.at("orbs"), 1);
+    EXPECT_EQ(effect->damage[0], 777);
+    EXPECT_EQ(effect->damage[1], 10);
+    EXPECT_EQ(effect->damage[2], 10);
+    mode = previous_mode;
+    NowMainEffect = previous;
 }
