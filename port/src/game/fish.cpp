@@ -115,7 +115,7 @@ int CFish::EatFood() {
         return 0;
     }
 
-    if (DistVector(food_position, position) > moonmod::ChronicleFishBiteRadius(1.0f)) { // MoonFactory: game.constants_set fishing_bite_radius / fishing.bite_distance_set (one storage)
+    if (DistVector(food_position, position) > 1.0f) {
         return 0;
     }
 
@@ -131,7 +131,7 @@ int CFish::BiteHook() {
         return 0;
     }
 
-    if (DistVector(food_position, position) > 1.0f) {
+    if (DistVector(food_position, position) > moonmod::ChronicleFishBiteRadius(1.0f)) { // MoonFactory: game.constants_set fishing_bite_radius / fishing.bite_distance_set (one storage); the take-the-hook check (PNACH 0x240364), not EatFood
         return 0;
     }
 

@@ -9,6 +9,7 @@
 
 #include "dialog/framework.hpp"
 #include "editloop.hpp"
+#include "fish.hpp"
 #include "main.hpp"
 #include "mainselect.hpp"
 #include "moonmod/chronicle_adapter.hpp"
@@ -294,6 +295,28 @@ TEST_F(TownOpsFixture, TypedOpsShareTheConstantsStorage) {
     config.api_owner_unloaded("a");
     EXPECT_FLOAT_EQ(moonmod::ChronicleTownBgmStartHour(11.0f), 11.0f);
     EXPECT_FLOAT_EQ(moonmod::ChronicleFishBiteRadius(1.0f), 1.0f);
+}
+
+// The bite radius is the compare in BiteHook (PNACH 0x240364, taking the hook); EatFood (nibbling the bait) keeps 1.0.
+TEST_F(TownOpsFixture, BiteRadiusIsInBiteHookNotEatFood) {
+    auto fish = std::make_unique<CFish>();
+    fish->food_radius = 1.0f;
+    fish->food_kind = 0;
+    for (float &affinity : fish->info.food_affinity) affinity = 100.0f; // the roll always passes
+    fish->food_position[0] = 1.5f;
+    fish->food_position[1] = fish->food_position[2] = 0.0f;
+    float position[4] = {};
+    fish->GetPosition(position);
+    fish->food_position[0] = position[0] + 1.5f;
+    fish->food_position[1] = position[1];
+    fish->food_position[2] = position[2];
+    EXPECT_EQ(fish->BiteHook(), 0);
+    EXPECT_EQ(fish->EatFood(), 0);
+    ASSERT_EQ(Call("a", "fishing.bite_distance_set", {{"distance", 2.0}}).status, ApiCallStatus::Ok);
+    EXPECT_EQ(fish->BiteHook(), 1);
+    EXPECT_EQ(fish->EatFood(), 0);
+    config.api_owner_unloaded("a");
+    EXPECT_EQ(fish->BiteHook(), 0);
 }
 
 TEST_F(TownOpsFixture, WorldGetHasANullAreaBeforeTheFirstDungeon) {
