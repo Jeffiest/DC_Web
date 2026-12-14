@@ -407,7 +407,7 @@ float SetBattleStyle(int map_no, int preserve_bgm) {
     }
 
     if (map_no != 5) {
-        if (!IsLastFloor(map_no, UserStatus->cur_floor)) {
+        if (!IsLastFloor(map_no, UserStatus->cur_floor) && !moonmod::ChronicleBattleBgmCrossfadeSkip()) { // MoonFactory: dungeons.battle_bgm_rule_set (RS-08)
             BtBattleMusic_Excg(nearest, &bgm_volume, &ambient_volume);
 
             if (ambient_volume > 0.0f) {

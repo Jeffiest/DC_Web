@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 
@@ -8,7 +9,11 @@
 #include "main.hpp"
 #include "monstorunit.hpp"
 #include "moonmod/chronicle_adapter.hpp"
+#include "battlemenu.hpp"
+#include "dungeonmap.hpp"
+#include "hitvalue.hpp"
 #include "moonmod/combat_formula.hpp"
+#include "moonmod/dungeonmap_layout.hpp"
 #include "moonmod/game_hooks.hpp"
 #include "savedata.hpp"
 #include "shot_effect_pack.hpp"
@@ -415,4 +420,149 @@ TEST(MoonModCombatApi, QueryAllListsDormantMonstersAndSetStatsRefusesPerField) {
     EXPECT_EQ(unit->monster[1].money_chance, 40);
     EXPECT_TRUE(set.value.at("refused").contains("item_resist"));
     mode = previous_mode; selectMapNo = previous_dungeon; SaveData = previous_save; NowMonstorUnit = previous_unit;
+}
+
+namespace {
+struct CombatWorldFixture {
+    CMonstorUnit *previous_unit = NowMonstorUnit;
+    CSaveData *previous_save = SaveData;
+    CHitValue *previous_hit = NowHitValue;
+    dc::game::CDungeonMap *previous_map = NowDngMap;
+    s32 previous_mode = mode, previous_dungeon = selectMapNo, previous_task = gameTask, previous_menu = BattleMenuFlag;
+    s32 previous_event = BtEventMode;
+    int previous_play = BtGameModeFlag;
+    int previous_zone_count = DngZoneFloorCount, previous_zone_seed = DngZoneFloorSeed, previous_gates = DngZoneGateCount;
+    DNG_ZONE_GATE previous_gate0 = DngZoneGateTable[0];
+    std::unique_ptr<CMonstorUnit> unit = std::make_unique<CMonstorUnit>();
+    std::unique_ptr<CSaveData> save = std::make_unique<CSaveData>();
+    CombatWorldFixture() {
+        moonmod::ResetChronicleCharactersForTests();
+        NowMonstorUnit = unit.get();
+        moonmod::ChronicleMonstersCleared(unit.get());
+        save->Initialize();
+        SaveData = save.get();
+        SaveData->GetDngStatus()->cur_georama = 0;
+        selectMapNo = 0;
+        mode = GAME_MODE_DUNGEON;
+    }
+    ~CombatWorldFixture() {
+        NowMonstorUnit = previous_unit; SaveData = previous_save; NowHitValue = previous_hit; NowDngMap = previous_map;
+        mode = previous_mode; selectMapNo = previous_dungeon; gameTask = previous_task; BattleMenuFlag = previous_menu;
+        BtEventMode = previous_event; BtGameModeFlag = previous_play;
+        DngZoneFloorCount = previous_zone_count; DngZoneFloorSeed = previous_zone_seed; DngZoneGateCount = previous_gates;
+        DngZoneGateTable[0] = previous_gate0;
+    }
+    void Live(int slot, int hp) {
+        unit->monster[slot].state = 2; unit->monster[slot].hp = hp; unit->monster[slot].max_hp = hp; unit->monster[slot].revealed = -1;
+        unit->alive_count = std::max(unit->alive_count, slot + 1);
+        moonmod::ChronicleMonsterActorCreated(unit.get(), slot);
+    }
+    std::string Handle(moonmod::RuntimeConfig &config, int index) {
+        const moonmod::ApiOperationSpec *query = moonmod::FindApiOperation("entities.query");
+        const moonmod::ApiCallResult all = config.api_handler("test.fx", *query, moonmod::Json::array({{{"all", true}}}));
+        return all.value.at("entities").at(index).at("entity_id").get<std::string>();
+    }
+};
+} // namespace
+
+TEST(MoonModCombatApi, WorldGetReportsMonstersLeftPausedAndMenuOpen) {
+    CombatWorldFixture fx;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const moonmod::ApiOperationSpec *world = moonmod::FindApiOperation("world.get");
+    ASSERT_NE(world, nullptr);
+    NowDngMap = &MainDungeonMap;
+    fx.Live(0, 40);
+    fx.Live(1, 40);
+    const auto get = [&]() { return config.api_handler("test.world", *world, moonmod::Json::array()); };
+    BattleMenuFlag = 0; BtEventMode = 0; BtGameModeFlag = BT_GAME_MODE_PLAY;
+    gameTask = GAME_TASK_PLAY;
+    moonmod::ApiCallResult r = get();
+    ASSERT_EQ(r.status, moonmod::ApiCallStatus::Ok) << r.message;
+    EXPECT_EQ(r.value.at("monsters_left"), fx.unit->GetMonstorNum());
+    EXPECT_FALSE(r.value.at("paused").get<bool>());
+    EXPECT_FALSE(r.value.at("menu_open").get<bool>());
+    EXPECT_TRUE(r.value.at("hud_visible").get<bool>());
+    gameTask = GAME_TASK_PAUSE;
+    r = get();
+    EXPECT_TRUE(r.value.at("paused").get<bool>());
+    EXPECT_FALSE(r.value.at("hud_visible").get<bool>());
+    gameTask = GAME_TASK_PLAY;
+    BattleMenuFlag = 1;
+    r = get();
+    EXPECT_FALSE(r.value.at("paused").get<bool>());
+    EXPECT_TRUE(r.value.at("menu_open").get<bool>());
+    EXPECT_FALSE(r.value.at("hud_visible").get<bool>());
+    BattleMenuFlag = 0;
+    gameTask = GAME_TASK_MENU_OPEN;
+    EXPECT_TRUE(get().value.at("menu_open").get<bool>());
+}
+
+TEST(MoonModCombatApi, DamageNumberShowsOverALiveEnemyAndRefusesBadCalls) {
+    CombatWorldFixture fx;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const moonmod::ApiOperationSpec *op = moonmod::FindApiOperation("effects.damage_number");
+    ASSERT_NE(op, nullptr);
+    fx.Live(0, 40);
+    const std::string handle = fx.Handle(config, 0);
+    const auto run = [&](const moonmod::Json &request) { return config.api_handler("test.dn", *op, moonmod::Json::array({request})); };
+    EXPECT_EQ(run({{"entity", handle}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(run({{"entity", handle}, {"amount", 100000}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(run({{"entity", handle}, {"amount", -1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    NowHitValue = nullptr;
+    EXPECT_EQ(run({{"entity", handle}, {"amount", 5}}).status, moonmod::ApiCallStatus::Failed); // none loaded
+    std::array<CHitValue, 32> numbers{};
+    NowHitValue = numbers.data();
+    EXPECT_EQ(run({{"entity", "bogus"}, {"amount", 5}}).status, moonmod::ApiCallStatus::Failed);
+    const moonmod::ApiCallResult shown = run({{"entity", handle}, {"amount", 123}});
+    ASSERT_EQ(shown.status, moonmod::ApiCallStatus::Ok) << shown.message;
+    EXPECT_EQ(shown.value.at("amount"), 123);
+    EXPECT_NE(numbers[0].active, 0);
+    EXPECT_EQ(numbers[0].kind, HIT_VALUE_MONSTER);
+    const moonmod::ApiCallResult zero = run({{"entity", handle}, {"amount", 0}});
+    ASSERT_EQ(zero.status, moonmod::ApiCallStatus::Ok) << zero.message;
+    EXPECT_EQ(numbers[1].kind, HIT_VALUE_ZERO);
+    fx.unit->monster[0].hp = 0; // dead: refused
+    EXPECT_EQ(run({{"entity", handle}, {"amount", 5}}).status, moonmod::ApiCallStatus::Failed);
+}
+
+TEST(MoonModCombatApi, SetStatsRefusesToMoveAGateKeyOntoAnEnemyThatAlreadyHoldsOne) {
+    CombatWorldFixture fx;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const moonmod::ApiOperationSpec *stats = moonmod::FindApiOperation("entities.set_stats");
+    ASSERT_NE(stats, nullptr);
+    fx.Live(0, 40);
+    fx.Live(1, 40);
+    fx.Live(2, 40);
+    NowDngMap = &MainDungeonMap;
+    DngZoneFloorCount = 2;
+    DngZoneFloorSeed = NowDngMap->map_seed;
+    DngZoneGateCount = 1;
+    DngZoneGateTable[0].key_item = ITEM_BONE_KEY;
+    DngZoneGateTable[0].zone = 1;
+    DngZoneGateTable[0].locked = 1;
+    fx.unit->monster[0].drop_item = ITEM_BONE_KEY;   // the key carrier (the champion)
+    fx.unit->monster[1].drop_item = ITEM_BONE_KEY;   // already holds a gate key
+    fx.unit->monster[2].drop_item = -1;
+    const auto run = [&](int slot, int item) {
+        return config.api_handler("test.key", *stats, moonmod::Json::array({{{"entity", fx.Handle(config, slot)}, {"drop_item", item}}}));
+    };
+    const moonmod::ApiCallResult refused = run(1, ITEM_BONE_KEY + 0);
+    EXPECT_EQ(refused.status, moonmod::ApiCallStatus::Ok); // same item already there: no move
+    fx.unit->monster[1].drop_item = ITEM_BONE_KEY;
+    // a different key onto the holder
+    DngZoneGateCount = 2;
+    DngZoneGateTable[1] = DngZoneGateTable[0];
+    DngZoneGateTable[1].key_item = ITEM_STONE_KEY;
+    const moonmod::ApiCallResult blocked = run(1, ITEM_STONE_KEY);
+    EXPECT_EQ(blocked.status, moonmod::ApiCallStatus::Failed);
+    EXPECT_NE(blocked.message.find("key move refused"), std::string::npos) << blocked.message;
+    EXPECT_EQ(fx.unit->monster[1].drop_item, ITEM_BONE_KEY); // nothing changed
+    // onto a free enemy it lands
+    const moonmod::ApiCallResult moved = run(2, ITEM_BONE_KEY);
+    ASSERT_EQ(moved.status, moonmod::ApiCallStatus::Ok) << moved.message;
+    EXPECT_EQ(fx.unit->monster[2].drop_item, ITEM_BONE_KEY);
+    DngZoneGateCount = 0;
 }

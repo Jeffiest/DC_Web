@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 /**
@@ -225,6 +226,15 @@ bool ChronicleTakeReturnToTitle();
 // game's are 1.2 and 0.2).
 bool  ChronicleFountainHealOff();
 bool  ChronicleBoneDoorSquare();
+// dungeons.battle_bgm_rule_set: true while the battle-BGM crossfade is skipped on non-last floors (RS-08).
+bool  ChronicleBattleBgmCrossfadeSkip();
+// Lamb's Sword thresholds (PW-13), shared with the items branch's game.constants_set lamb_wolf_threshold (the model change,
+// retail 0.2 of its durability; menu_misc.cpp MenuWeaponSpSet and dun/gameloop.cpp SwordDmgCheck1) and lamb_human_threshold
+// (the stat boost, retail 0.2). MERGE POINT: the items branch defines these two getters; ChronicleLambThresholdsSet is the
+// combat branch's stand-in (no constants_set here) and goes away on merge.
+double ChronicleLambTransformThreshold(double retail);
+float  ChronicleLambStatsThreshold(float retail);
+void   ChronicleLambThresholdsSet(std::optional<double> wolf, std::optional<double> human);
 float ChronicleCircleFundsUp();
 float ChronicleCircleFundsDown();
 // dungeons.clown_rewards_set: replaces the clown's two offers (GetPieroItem) when a mod set them.

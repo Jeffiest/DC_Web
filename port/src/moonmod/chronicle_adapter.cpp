@@ -4634,6 +4634,7 @@ ApiCallResult GetEntity(const Json &args) {
     return {ApiCallStatus::Ok, std::move(result), {}};
 }
 
+bool ZonedFloorShown();
 ApiCallResult SetEntityStats(const Json &args) {
     if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !args[0].contains("entity")) {
         return Invalid("expected {entity = generation_checked_handle, hp?, max_hp?, defense?, reward_exp?, reward_money?, drop_item?, "
@@ -4740,6 +4741,20 @@ ApiCallResult SetEntityStats(const Json &args) {
     // MoonFactory: a dormant monster (state other than 2, or not yet revealed) can be changed too
     if (monster.state == -1 || monster.hp <= 0 || monster.max_hp <= 0 || monster.hp > monster.max_hp) {
         return Failed("stats can only be changed on a live Chronicle enemy (dormant ones included)");
+    }
+    // MoonFactory: a floor-gate key moved onto an enemy (the champion hands its key on) must not land on an enemy that already
+    // carries a gate key of its own: that key would be overwritten and lost. A clear failure, nothing is changed.
+    if (set_drop && requested_drop != monster.drop_item && requested_drop >= 0 && ZonedFloorShown()) {
+        const auto is_gate_key = [](int item) {
+            for (int g = 0; g < DngZoneGateCount; ++g) {
+                if (DngZoneGateTable[g].key_item == item) return true;
+            }
+            return false;
+        };
+        if (is_gate_key(requested_drop) && is_gate_key(monster.drop_item)) {
+            return Failed("key move refused: this enemy already carries a gate key (drop_item " + std::to_string(monster.drop_item) +
+                          "); give the key to an enemy that holds none");
+        }
     }
     const int hp_before = monster.hp;
     const int max_hp_before = monster.max_hp;
@@ -9839,6 +9854,28 @@ ApiCallResult SetBoneDoorRule(std::string_view owner, const Json &args) {
     return {ApiCallStatus::Ok, {{"open_with", rule}}, {}};
 }
 
+// dungeons.battle_bgm_rule_set: with crossfade = "last_floor_only", the proximity battle-BGM crossfade (BtBattleMusic_Excg) and the
+// floor's ambient sound are skipped on every floor but the last (RS-08, Enhanced's "battle music" patch: music already
+// playing keeps playing). "default" gives the game's behaviour back.
+std::string g_battle_bgm_rule_owner;
+ApiCallResult SetBattleBgmRule(std::string_view owner, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != 1 || !args[0].contains("crossfade") ||
+        !args[0]["crossfade"].is_string()) {
+        return Invalid("expected {crossfade = \"last_floor_only\" or \"default\"}");
+    }
+    const std::string &rule = args[0]["crossfade"].get_ref<const std::string &>();
+    if (rule != "last_floor_only" && rule != "default") return Invalid("crossfade is \"last_floor_only\" or \"default\"");
+    if (!g_battle_bgm_rule_owner.empty() && g_battle_bgm_rule_owner != owner) return Failed("another mod already set the battle music rule");
+    if (rule == "last_floor_only") g_battle_bgm_rule_owner = std::string(owner);
+    else g_battle_bgm_rule_owner.clear();
+    return {ApiCallStatus::Ok, {{"crossfade", rule}}, {}};
+}
+
+// Lamb's Sword thresholds (PW-13). MERGE POINT: the items branch (claude/engine-items) owns these through game.constants_set
+// (lamb_wolf_threshold / lamb_human_threshold, engine_ops_moonmod.cpp) and defines the same two getters. On merge, drop this
+// storage, ChronicleLambThresholdsSet and its declaration, and keep the items branch's getters (same names and signatures).
+std::optional<double> g_lamb_wolf_threshold, g_lamb_human_threshold;
+
 // dungeons.funds_circle_multiplier_set: the money circles' arithmetic. up: the money circle adds up * Gilda + 10 (the
 // game: 1.2); down: the loss circle takes down * Gilda (the game: 0.2). {} gives the game's back.
 std::string g_circle_funds_owner;
@@ -14025,6 +14062,7 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
     if (operation.path == "dungeons.deepest_floor_set") return SetDeepestFloor(args);
     if (operation.path == "dungeons.fountain_heal_set") return SetFountainHeal(mod_id, args);
     if (operation.path == "dungeons.bone_door_rule_set") return SetBoneDoorRule(mod_id, args);
+    if (operation.path == "dungeons.battle_bgm_rule_set") return SetBattleBgmRule(mod_id, args);
     if (operation.path == "dungeons.funds_circle_multiplier_set") return SetCircleFunds(mod_id, args);
     if (operation.path == "effects.damage_number") return DamageNumber(args);
     if (operation.path == "combat.orb_damage_set") return SetOrbDamage(args);
@@ -17058,6 +17096,10 @@ bool ChronicleFloorSelectOff() { return !g_floor_select_owner.empty(); }
 // MoonFactory: dungeons.fountain_heal_set, dungeons.bone_door_rule_set, dungeons.funds_circle_multiplier_set
 bool  ChronicleFountainHealOff() { return !g_fountain_owner.empty(); }
 bool  ChronicleBoneDoorSquare() { return !g_bone_door_owner.empty(); }
+bool  ChronicleBattleBgmCrossfadeSkip() { return !g_battle_bgm_rule_owner.empty(); }
+double ChronicleLambTransformThreshold(double retail) { return g_lamb_wolf_threshold.value_or(retail); }
+float  ChronicleLambStatsThreshold(float retail) { return static_cast<float>(g_lamb_human_threshold.value_or(retail)); }
+void   ChronicleLambThresholdsSet(std::optional<double> wolf, std::optional<double> human) { g_lamb_wolf_threshold = wolf; g_lamb_human_threshold = human; }
 float ChronicleCircleFundsUp() { return g_circle_funds_up; }
 float ChronicleCircleFundsDown() { return g_circle_funds_down; }
 
@@ -17743,7 +17785,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
                              "georama.atla_list", "georama.atla_collect", "georama.atla_spawn", "georama.satisfaction_get",
                              "locations.list", "locations.get", "locations.register",
                              "georama.request_set", "dungeons.list", "dungeons.get", "dungeons.register", "dungeons.set_layout", "dungeons.set_seed", "dungeons.set_opened_chests", "dungeons.chests_get", "dungeons.set_zones", "dungeons.zones_get", "dungeons.set_exits", "dungeons.warp", "dungeons.drop_gilda", "dungeons.enter_floor", "dungeons.set_arrival", "dungeons.set_exit_room", "dungeons.set_population", "dungeons.set_enemy_survival",
-                             "dungeons.floor_rules_get", "dungeons.floor_rules_set", "dungeons.floor_redirect", "dungeons.set_shortcuts", "dungeons.shortcuts_get", "dungeons.set_weapon_drops", "dungeons.chest_weapons_add", "dungeons.chest_weapons_clear", "dungeons.set_backrooms", "dungeons.set_story_exits", "dungeons.set_floor_select", "game.return_to_title", "dungeons.leave", "dungeons.limit_zone_set", "dungeons.limit_zone_get", "input.pad_get", "dungeons.deepest_floor_set", "dungeons.fountain_heal_set", "dungeons.bone_door_rule_set", "dungeons.funds_circle_multiplier_set", "effects.damage_number", "combat.orb_damage_set", "dungeons.chests_set", "dungeons.circles_set", "dungeons.circles_get", "dungeons.clown_rewards_set", "ui.message_box", "dungeons.set_quick_passage", "world.set_roads", "dungeons.play_event", "dungeons.set_npc_marks", "dungeons.set_npc_models", "dungeons.set_warden_room", "dungeons.set_character_blocks", "weapons.style_set", "weapons.style_clear", "effects.burst", "entities.tint", "entities.knockback", "dungeons.warden_room_get", "dungeons.warden_room_release", "dungeons.room_seal", "dungeons.room_release", "dungeons.zone_gate_open", "dungeons.set_rest_room", "dungeons.rest_room_get", "ui.choice_open", "ui.choice_close", "ui.map_open", "ui.map_close", "ui.sky_open", "ui.sky_close", "dungeons.map_snapshot", "dungeons.set_seen", "dungeons.set_waypoint", "ui.boss_card", "world.dungeon_npc_set", "world.dungeon_npc_clear", "world.ghost_get", "world.ghost_play", "ui.run_menu_set", "ui.run_menu_clear", "ui.run_menu_open", "ui.run_menu_close", "dungeons.loot_get", "dungeons.loot_override",
+                             "dungeons.floor_rules_get", "dungeons.floor_rules_set", "dungeons.floor_redirect", "dungeons.set_shortcuts", "dungeons.shortcuts_get", "dungeons.set_weapon_drops", "dungeons.chest_weapons_add", "dungeons.chest_weapons_clear", "dungeons.set_backrooms", "dungeons.set_story_exits", "dungeons.set_floor_select", "game.return_to_title", "dungeons.leave", "dungeons.limit_zone_set", "dungeons.limit_zone_get", "input.pad_get", "dungeons.deepest_floor_set", "dungeons.fountain_heal_set", "dungeons.bone_door_rule_set", "dungeons.battle_bgm_rule_set", "dungeons.funds_circle_multiplier_set", "effects.damage_number", "combat.orb_damage_set", "dungeons.chests_set", "dungeons.circles_set", "dungeons.circles_get", "dungeons.clown_rewards_set", "ui.message_box", "dungeons.set_quick_passage", "world.set_roads", "dungeons.play_event", "dungeons.set_npc_marks", "dungeons.set_npc_models", "dungeons.set_warden_room", "dungeons.set_character_blocks", "weapons.style_set", "weapons.style_clear", "effects.burst", "entities.tint", "entities.knockback", "dungeons.warden_room_get", "dungeons.warden_room_release", "dungeons.room_seal", "dungeons.room_release", "dungeons.zone_gate_open", "dungeons.set_rest_room", "dungeons.rest_room_get", "ui.choice_open", "ui.choice_close", "ui.map_open", "ui.map_close", "ui.sky_open", "ui.sky_close", "dungeons.map_snapshot", "dungeons.set_seen", "dungeons.set_waypoint", "ui.boss_card", "world.dungeon_npc_set", "world.dungeon_npc_clear", "world.ghost_get", "world.ghost_play", "ui.run_menu_set", "ui.run_menu_clear", "ui.run_menu_open", "ui.run_menu_close", "dungeons.loot_get", "dungeons.loot_override",
                              "dungeons.back_floor_get", "dungeons.back_floor_enter",
                              "world.register_dungeon",
                              "weapons.list", "weapons.get", "weapons.give", "weapons.register", "weapons.equip", "weapons.remove", "weapons.upgrade",
@@ -17884,6 +17926,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
         if (g_floor_select_owner == mod_id) g_floor_select_owner.clear();
         if (g_fountain_owner == mod_id) g_fountain_owner.clear();
         if (g_bone_door_owner == mod_id) g_bone_door_owner.clear();
+        if (g_battle_bgm_rule_owner == mod_id) g_battle_bgm_rule_owner.clear();
         if (g_circle_funds_owner == mod_id) {
             g_circle_funds_owner.clear();
             g_circle_funds_up = 1.2f;
