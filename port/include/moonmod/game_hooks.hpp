@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 
 /**
  * @file
@@ -230,11 +231,9 @@ bool  ChronicleBoneDoorSquare();
 bool  ChronicleBattleBgmCrossfadeSkip();
 // Lamb's Sword thresholds (PW-13), shared with the items branch's game.constants_set lamb_wolf_threshold (the model change,
 // retail 0.2 of its durability; menu_misc.cpp MenuWeaponSpSet and dun/gameloop.cpp SwordDmgCheck1) and lamb_human_threshold
-// (the stat boost, retail 0.2). MERGE POINT: the items branch defines these two getters; ChronicleLambThresholdsSet is the
-// combat branch's stand-in (no constants_set here) and goes away on merge.
-double ChronicleLambTransformThreshold(double retail);
-float  ChronicleLambStatsThreshold(float retail);
-void   ChronicleLambThresholdsSet(std::optional<double> wolf, std::optional<double> human);
+// (the stat boost, retail 0.2). The getters are defined with the constants in engine_ops_moonmod.cpp (declared below).
+// ChronicleCircleFundsUp is the money circles' coefficient: the same storage as game.constants_set trap_money_multiplier
+// (see ChronicleFundsCircleBonus); ChronicleCircleFundsDown (the loss circle) has no constant and is stored by the adapter.
 float ChronicleCircleFundsUp();
 float ChronicleCircleFundsDown();
 // dungeons.clown_rewards_set: replaces the clown's two offers (GetPieroItem) when a mod set them.
@@ -252,6 +251,47 @@ void  ChronicleMessageBoxShown();
 // The menus and the town.
 bool TakeManagerMenuOpenRequest();
 void ChronicleModVillagerTalked(int index);
+// A town resident (not a mod's own villager) is talked to, before the talk script runs: game.npc.talk is published at once,
+// so a characters.talk_override issued in its handler applies to this talk. slot is the villager slot, info_id the
+// map's villager table entry, name the villager's model stem (p01a).
+void ChronicleVillagerTalkStarted(int map_no, int slot, int info_id, const char *name);
+// The greeting (or the choice prompt) of that talk is about to be made in the window: game.npc.talk is published now,
+// so a characters.talk_override from its handler is this talk's own. Once per talk.
+void ChronicleVillagerTalkShown();
+// The text a mod set for this talk's first plain message (characters.talk_override); true once, then false.
+bool ChronicleTakeTalkOverride(std::string &text);
+// party.town_menu_rule_set: the Allies page in town confirmed on `character` (a character id 0-5). True when the town's
+// walking character switched (a mod's rule allows it here and he or she is recruited); false: the game's error beep.
+bool ChronicleTownMenuSelect(int character);
+// party.town_ally_rules_set: what a walking ally (not Toan) may do. Always true while no mod set a rule or Toan walks.
+inline constexpr int kTownAllyEventPoints = 0;
+inline constexpr int kTownAllyStairs = 1;
+inline constexpr int kTownAllyFadeEvents = 2;
+bool ChronicleTownAllyAllows(int rule);
+bool ChronicleTownAllyDoorsLimited();
+// An event program (a talk, a door, a cutscene) a walking ally may not start in this map / interior ("" outside).
+bool ChronicleTownEventBlocked(int program, const char *interior);
+// No map-part event points are made at this map's init while an ally walks.
+bool ChronicleTownAllySkipsEventInit(int map_no);
+bool ChronicleTownAllyDoorOpen(bool house_complete, bool parts_complete);
+float ChronicleTownEyeHeight(float retail);
+// A fishing spot's event starts fishing: false keeps the walker out of it (fishing rule); true publishes game.fishing.started.
+bool ChronicleFishingStarts();
+// A landed fish: the points it is worth after fishing.weights_set; and game.fish.caught (size is the raw fish size).
+int  ChronicleFishPoints(int fish_kind, int points);
+void ChronicleFishCaught(int fish_kind, float size);
+// fishing.visible_set: the fish of this water show (map_no the area, spot the fishing spot).
+bool ChronicleFishVisible(int map_no, int spot);
+// world.clock_areas_set: the area keeps its clock running (its map script's TIME_STOP is skipped).
+bool ChronicleClockRunsInArea(int map_no);
+// world.clock_areas_set fixed_lighting: lighting and sky use this time, not the clock, in the added areas (RS-78).
+float ChronicleClockLightTime(float now_time);
+// world.clock_areas_set full_bgm: the town music plays at full volume all day there (RS-78).
+bool ChronicleClockFullBgm(int map_no);
+// world.town_bgm_silent_end_set: the hour the town music's silent window ends (retail 11.0; Enhanced 9.0).
+float ChronicleTownBgmSilentEnd(float retail); // same storage as ChronicleTownBgmStartHour (game.constants_set town_bgm_start_hour)
+// fishing.bite_distance_set: how close a fish must be to eat the bait (retail 1.0; Enhanced 2.0).
+float ChronicleFishBiteDistance(float retail); // same storage as ChronicleFishBiteRadius (game.constants_set fishing_bite_radius)
 int  ChronicleTownMotionRemap(CCharacter *character, int motion_no);
 void DrawChronicleDungeonBadges();
 
@@ -333,6 +373,11 @@ float  ChronicleTownBgmStartHour(float retail);            // game.constants_set
 float  ChronicleFishBiteRadius(float retail);              // game.constants_set fishing_bite_radius
 float  ChronicleXiaoFpHeight(float retail);                // game.constants_set xiao_fp_height
 float  ChronicleTownEyeHeight(float retail);               // the town first-person camera's height for the walking character
+// One storage for the shared constants: the typed ops (dungeons.funds_circle_multiplier_set, world.town_bgm_silent_end_set,
+// fishing.bite_distance_set, party.town_ally_rules_set xiao_fp_height) write the same per-mod entry that game.constants_set
+// does; the last mod to set a name wins, and a mod's entries go when it unloads. A nullopt value removes this mod's entry.
+// name: one of the game.constants_set keys; values are validated by the caller's op.
+void   ChronicleConstantWrite(std::string_view owner, std::string_view name, std::optional<double> value);
 int    ChronicleWeaponRuntimeAttack(int chara, int slot, int item_no, int computed); // player.weapon_runtime_set
 void   MoonModNoteNativeItemUse(int item_no, int chara);   // the item menu used an item: game.item_used native = true
 

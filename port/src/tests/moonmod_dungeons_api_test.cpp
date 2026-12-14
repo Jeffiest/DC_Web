@@ -1041,11 +1041,32 @@ TEST(MoonModDungeonsApi, BattleBgmRuleIsOwnedReleasedAndOffByDefault) {
 }
 
 TEST(MoonModDungeonsApi, LambThresholdGettersReturnRetailUnlessSet) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
     EXPECT_DOUBLE_EQ(moonmod::ChronicleLambTransformThreshold(0.2), 0.2);
     EXPECT_FLOAT_EQ(moonmod::ChronicleLambStatsThreshold(0.2f), 0.2f);
-    moonmod::ChronicleLambThresholdsSet(0.5, 0.35);
+    ASSERT_EQ(CallOp(config, "test.lamb", "game.constants_set", {{"lamb_wolf_threshold", 0.5}, {"lamb_human_threshold", 0.35}}).status, moonmod::ApiCallStatus::Ok);
     EXPECT_DOUBLE_EQ(moonmod::ChronicleLambTransformThreshold(0.2), 0.5);
     EXPECT_FLOAT_EQ(moonmod::ChronicleLambStatsThreshold(0.2f), 0.35f);
-    moonmod::ChronicleLambThresholdsSet(std::nullopt, std::nullopt);
+    config.api_owner_unloaded("test.lamb");
     EXPECT_DOUBLE_EQ(moonmod::ChronicleLambTransformThreshold(0.2), 0.2);
+}
+
+// The typed trap-money op and game.constants_set trap_money_multiplier are one storage: the last write wins and an unload
+// removes the owner's.
+TEST(MoonModDungeonsApi, CircleFundsUpSharesTheTrapMoneyConstant) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    ASSERT_EQ(CallOp(config, "test.rules", "dungeons.funds_circle_multiplier_set", {{"up", 2.0}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFundsCircleBonus(1.2f), 2.0f);
+    const moonmod::ApiCallResult constants = CallOp(config, "test.rules", "game.constants_set", {{"xiao_fp_height", 5.0}});
+    ASSERT_EQ(constants.status, moonmod::ApiCallStatus::Ok);
+    EXPECT_DOUBLE_EQ(constants.value.at("trap_money_multiplier").get<double>(), 2.0);
+    ASSERT_EQ(CallOp(config, "test.rules", "game.constants_set", {{"trap_money_multiplier", 3.0}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 3.0f);
+    ASSERT_EQ(CallOp(config, "test.rules", "dungeons.funds_circle_multiplier_set", moonmod::Json::object()).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 1.2f);
+    config.api_owner_unloaded("test.rules");
 }

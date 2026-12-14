@@ -728,6 +728,38 @@ float ChronicleFundsCircleBonus(float retail) {
     const auto multiplier = ConstantOf(&Constants::funds_circle_multiplier);
     return multiplier ? static_cast<float>(*multiplier - 1.0) : retail;
 }
+void ChronicleConstantWrite(std::string_view owner, std::string_view name, std::optional<double> value) {
+    static constexpr std::array<std::pair<std::string_view, std::optional<double> Constants::*>, 7> fields = {{
+        {"lamb_wolf_threshold", &Constants::lamb_wolf_threshold},
+        {"lamb_human_threshold", &Constants::lamb_human_threshold},
+        {"funds_circle_multiplier", &Constants::funds_circle_multiplier},
+        {"trap_money_multiplier", &Constants::trap_money_multiplier},
+        {"town_bgm_start_hour", &Constants::town_bgm_start_hour},
+        {"fishing_bite_radius", &Constants::fishing_bite_radius},
+        {"xiao_fp_height", &Constants::xiao_fp_height},
+    }};
+    const auto field = std::ranges::find(fields, name, &decltype(fields)::value_type::first);
+    if (field == fields.end()) return;
+    auto existing = std::ranges::find(g_constants, std::string(owner), &std::pair<std::string, Constants>::first);
+    if (!value) {
+        if (existing == g_constants.end()) return;
+        existing->second.*(field->second) = std::nullopt;
+        const Constants &c = existing->second;
+        if (!c.lamb_wolf_threshold && !c.lamb_human_threshold && !c.funds_circle_multiplier && !c.trap_money_multiplier && !c.town_bgm_start_hour &&
+            !c.fishing_bite_radius && !c.xiao_fp_height) {
+            g_constants.erase(existing);
+        }
+        return;
+    }
+    if (existing == g_constants.end()) {
+        if (g_constants.size() >= 64) return;
+        g_constants.push_back({std::string(owner), Constants{}});
+        existing = std::prev(g_constants.end());
+    }
+    existing->second.*(field->second) = value;
+}
+float ChronicleTownBgmSilentEnd(float retail) { return ChronicleTownBgmStartHour(retail); }
+float ChronicleFishBiteDistance(float retail) { return ChronicleFishBiteRadius(retail); }
 float ChronicleTownBgmStartHour(float retail) {
     return static_cast<float>(ConstantOf(&Constants::town_bgm_start_hour).value_or(retail));
 }

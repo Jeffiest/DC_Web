@@ -298,7 +298,7 @@ struct Runtime::Impl {
             return;
         }
         Json location = Json::object();
-        for (const char *field : {"context", "area_id", "map_id", "sub_map_id", "dungeon_id", "floor_id"}) {
+        for (const char *field : {"context", "area_id", "map_id", "map_no", "sub_map_id", "dungeon_id", "floor_id"}) {
             const auto value = result.value.find(field);
             if (value != result.value.end() && (value->is_string() || value->is_number_integer() || value->is_null())) {
                 location[field] = *value;

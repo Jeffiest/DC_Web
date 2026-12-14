@@ -157,6 +157,8 @@ void ChronicleNativeItemPickedUp(int item_no, int count, int character = -1, int
 void ResetChronicleItemsForTests();
 void ResetChronicleWeaponsForTests();
 void ResetChronicleCharactersForTests();
+// A test stands the town's walking character (0 Toan .. 5 Osmond) as the model loaded for the town.
+void SetChronicleTownWalkerForTests(int character);
 void ResetChronicleDungeonsForTests();
 void ResetChronicleLocationsForTests();
 void ResetChronicleSignatureForTests();
