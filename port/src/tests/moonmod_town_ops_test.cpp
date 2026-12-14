@@ -2,12 +2,15 @@
 // fishing). Each case exercises the op's validation and the state the game's hooks read.
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "dialog/framework.hpp"
 #include "editloop.hpp"
 #include "main.hpp"
+#include "mainselect.hpp"
 #include "moonmod/chronicle_adapter.hpp"
 #include "moonmod/game_hooks.hpp"
 #include "moonmod/runtime.hpp"
@@ -27,12 +30,16 @@ struct TownOpsFixture : ::testing::Test {
     moonmod::RuntimeConfig config;
     std::unique_ptr<CSaveData> save;
     CSaveData *previous_save = nullptr;
+    VILLAGER_INFO villagers[16] = {};
+    VILLAGER_INFO *previous_villagers = nullptr;
     s32 previous_mode = 0;
     int previous_map = 0;
 
     void SetUp() override {
         moonmod::ResetChronicleCharactersForTests();
         moonmod::SetChronicleTownWalkerForTests(0);
+        previous_villagers = EdEventInfo.villagers;
+        EdEventInfo.villagers = villagers;
         previous_save = SaveData;
         previous_mode = mode;
         previous_map = MapNo;
@@ -42,12 +49,18 @@ struct TownOpsFixture : ::testing::Test {
         moonmod::ConfigureChronicleApi(config);
         dialog::Shutdown();
         dialog::Init();
+        dialog::SetTextMeasurer([](std::string_view text) { return 10.0f * static_cast<float>(text.size()); });
+        dialog::SetLayoutConfig(dialog::LayoutConfig{});
+        dialog::SetTokenContext(dialog::TokenContext{});
+        dialog::SetInterceptAllNpcs(false);
+        LanguageCode = 2;
     }
     void TearDown() override {
         moonmod::ResetChronicleCharactersForTests();
         moonmod::SetChronicleTownWalkerForTests(0);
         dialog::Shutdown();
         SaveData = previous_save;
+        EdEventInfo.villagers = previous_villagers;
         mode = previous_mode;
         MapNo = previous_map;
     }
@@ -172,7 +185,7 @@ TEST_F(TownOpsFixture, AllyRulesApplyOnlyWhileAnAllyWalks) {
     ASSERT_EQ(Call("a", "party.town_ally_rules_set",
                    {{"stairs", false}, {"event_points", false}, {"fishing", false}, {"house_doors", "complete_or_parts"},
                     {"xiao_fp_height", 5.0}, {"fade_events", false}, {"skip_event_init_maps", {11, 14}},
-                    {"event_blocks", {{{"map", 3}, {"interior", "i04h01"}, {"program", 77}}, {{"map", 3}, {"flag", 12}, {"flag_value", false}}}}}).status,
+                    {"event_blocks", {{{"map", 3}, {"interior", "i04h01"}, {"program", 77}}, {{"map", 3}, {"program", 5}, {"flag", 12}, {"flag_value", false}}}}}).status,
               ApiCallStatus::Ok);
     // Toan walks: retail.
     EXPECT_TRUE(moonmod::ChronicleTownAllyAllows(moonmod::kTownAllyStairs));
