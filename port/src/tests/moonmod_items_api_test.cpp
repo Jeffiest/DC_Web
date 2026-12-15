@@ -690,3 +690,41 @@ TEST(MoonModItemsApi, TargetBarTurnsOnAndItsMeterChecksTheMonster) {
     EXPECT_FALSE(MoonModTargetBarDraw(0));
     EnemyLifeGage.life_max = 0;
 }
+
+// items.remove {quick_slot = N} / {selected = true} takes from that slot itself, not from the bag or the first slot
+// that holds the item.
+TEST(MoonModItemsApi, RemoveFromANamedQuickSlot) {
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const moonmod::ApiOperationSpec *remove_operation = moonmod::FindApiOperation("items.remove");
+    ASSERT_NE(remove_operation, nullptr);
+    struct SaveDataScope {
+        CSaveData *previous = SaveData;
+        std::unique_ptr<CSaveData> owned = std::make_unique<CSaveData>();
+        ~SaveDataScope() { SaveData = previous; }
+    } save_scope;
+    save_scope.owned->Initialize();
+    SaveData = save_scope.owned.get();
+    CDngStatusData *status = SaveData->GetDngStatus();
+    ASSERT_NE(status, nullptr);
+    auto &pack = status->item_pack;
+    const int bread_no = ITEM_BREAD;
+    pack.quick_item_slot[0] = static_cast<s16>(bread_no);
+    pack.quick_item_qty[0] = 2;
+    pack.quick_item_slot[1] = static_cast<s16>(bread_no); // the same item in two slots
+    pack.quick_item_qty[1] = 3;
+    auto call = [&](const moonmod::Json &request) {
+        return config.api_handler("test.moonmod.chronicle-items", *remove_operation, moonmod::Json::array({request}));
+    };
+    const auto first = call({{"quick_slot", 2}, {"count", 2}});
+    ASSERT_EQ(first.status, moonmod::ApiCallStatus::Ok) << first.message;
+    EXPECT_EQ(pack.quick_item_qty[1], 1);
+    EXPECT_EQ(pack.quick_item_qty[0], 2); // the other slot is untouched
+    const auto capped = call({{"quick_slot", 2}, {"count", 9}});
+    ASSERT_EQ(capped.status, moonmod::ApiCallStatus::Ok) << capped.message;
+    EXPECT_EQ(capped.value.value("removed", -1), 1);
+    EXPECT_EQ(pack.quick_item_qty[1], 0);
+    EXPECT_EQ(pack.quick_item_slot[1], -1);
+    EXPECT_EQ(pack.quick_item_qty[0], 2);
+    EXPECT_EQ(call({{"quick_slot", 2}}).status, moonmod::ApiCallStatus::Failed); // now empty
+}

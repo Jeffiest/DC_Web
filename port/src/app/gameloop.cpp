@@ -436,6 +436,7 @@ void ReturnToTitle() {
     GamePad.KeyLock(0);
     MGSetBGColor(0.0f, 0.0f, 0.0f, 128.0f);
     StartEventNo = -1;
+    moonmod::ChronicleSessionReset(); // per-session mod state does not carry into the next save
     MapJump(800, -1);
 }
 
@@ -1137,7 +1138,15 @@ int RunGame([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
                 break;
             }
 
-            if (result == 0 && battlemenu::TakeBattleMenuTitleRequest()) {
+            // MoonFactory: game.return_to_title asks for the same leave as the pause menu's Quit (a menu that is open closes first)
+            const bool mod_title = result == 0 && moonmod::ChronicleTakeReturnToTitle();
+            if (mod_title && BattleMenuFlag != 0) {
+                ExitBattleMenu(1);
+                BattleMenuFlag = 0;
+                BtlEffectFlag = 0;
+                BtlEffectCt = 0.0f;
+            }
+            if (result == 0 && (battlemenu::TakeBattleMenuTitleRequest() || mod_title)) {
                 ReturnToTitle();
                 break;
             }

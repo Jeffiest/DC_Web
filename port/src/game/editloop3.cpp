@@ -33,6 +33,7 @@
 #include "dataset.hpp"
 #include "debugfont.hpp"
 #include "dialog/npc.hpp"
+#include "text/gametext.hpp"
 #include "dngstatusdata.hpp"
 #include "ebattle.hpp"
 #include "edit.hpp"
@@ -229,6 +230,11 @@ int EdInitEventPoint(CMapParts *parts, short *indices, EPARTS_FUNC_DATA *functio
 
     for (int i = 0; i < function_count; i++, function++) {
         ED_EVENT_POINT *point = nullptr;
+
+        // MoonFactory: party.town_ally_rules_set skip_event_init_maps -- no map-part event points while an ally walks here.
+        if (moonmod::ChronicleTownAllySkipsEventInit(MapNo)) {
+            continue;
+        }
 
         switch (function->kind) {
             case EPARTS_FUNC_ITEM_BOX:
@@ -9367,9 +9373,39 @@ int           TalkMesNo;
 
 // The dialog framework is offered the conversation on its first tick.
 TalkDialog talk_dialog = TalkDialog::Retail;
+
+// MoonFactory: characters.talk_override -- a mod's text for the first plain message of this talk, put in EditMes1's
+// message file for it; EdCloseTalkMes gives the villager's own messages back.
+dc::text::GameTextFile g_talk_override_file;
+short                 *g_talk_override_saved = nullptr;
+bool                   g_talk_override_on = false;
+bool                   g_talk_shown = false; // game.npc.talk was published for this talk
 } // namespace
 
+// A talk that ended without EdCloseTalkMes (cut by a map jump or a return to the title) leaves the override on.
+// Same map: the villagers' own messages go back now. A new map's message file replaces the buffer, so there the
+// saved pointer is stale and is only forgotten (EdTalkOverrideAbandon).
+void EdTalkOverrideRestore() {
+    if (!g_talk_override_on) return;
+    if (g_talk_override_saved != nullptr) EditMes1.SetBuff(g_talk_override_saved);
+    g_talk_override_saved = nullptr;
+    g_talk_override_on = false;
+}
+
+void EdTalkOverrideAbandon() {
+    g_talk_override_saved = nullptr;
+    g_talk_override_on = false;
+}
+
+bool EdTalkOverrideActive() { return g_talk_override_on; }
+
+void EdTalkOverrideBeginForTests(short *saved) {
+    g_talk_override_saved = saved;
+    g_talk_override_on = true;
+}
+
 int EdTalkModeInit(CNPCharacter *villager, int character_info_id) {
+    EdTalkOverrideRestore(); // MoonFactory: a talk that was cut off does not leave its override for this one
     if (villager->villager_id < 0) {
         return 0;
     }
@@ -9398,6 +9434,17 @@ int EdTalkModeInit(CNPCharacter *villager, int character_info_id) {
     talk_select = 0;
     EdEventInfo.talk_npc_id = villager - EdVillager;
     EdEventInfo.talk_select_prompt = -1;
+
+    // MoonFactory: game.npc.talk -- a town resident is talked to (a mod's villager has its own event); the event is
+    // published when their greeting is about to be shown (EdTalkMode), with what is known now.
+    g_talk_shown = false;
+    {
+        const int slot = static_cast<int>(villager - EdVillager);
+        const char *name = talk_chara_info_id >= 0 && talk_chara_info_id < 16 ? EdEventInfo.villagers[talk_chara_info_id].name
+                                                                              : villager->resource_name;
+        moonmod::ChronicleVillagerTalkStarted(MapNo, slot, talk_chara_info_id, name);
+    }
+
     return 1;
 }
 
@@ -9414,6 +9461,12 @@ namespace {
  * Closes the conversation window and leaves it ready for the next message.
  */
 void EdCloseTalkMes() {
+    if (g_talk_override_on) {
+        EditMes1.SetBuff(g_talk_override_saved);
+        g_talk_override_saved = nullptr;
+        g_talk_override_on = false;
+    }
+
     EditMes1.text_rate = EditMes1.text_rate_set;
     EditMes1.mes_made = -1;
     EditMes1.fade_in = false;
@@ -9782,6 +9835,11 @@ int EdTalkMode(CCharacter *player, CCameraFollow *camera, int mode, int *selecti
     switch (talk_mode) {
         case TalkModeState::Select:
             if (TalkMesMake != 0) {
+                if (!g_talk_shown) {
+                    g_talk_shown = true;
+                    moonmod::ChronicleVillagerTalkShown();
+                }
+
                 EditMes1.text_rate = 0.0f;
                 TalkMesMake = EditMes1.MakeMesWin(TalkMesNo);
             }
@@ -9789,6 +9847,22 @@ int EdTalkMode(CCharacter *player, CCameraFollow *camera, int mode, int *selecti
             break;
         case TalkModeState::Message:
             if (TalkMesMake != 0) {
+                if (!g_talk_shown) {
+                    g_talk_shown = true;
+                    moonmod::ChronicleVillagerTalkShown();
+                }
+
+                if (!g_talk_override_on) {
+                    std::string override_text;
+
+                    if (moonmod::ChronicleTakeTalkOverride(override_text) && g_talk_override_file.Set(0, override_text) >= 0) {
+                        g_talk_override_saved = EditMes1.buff;
+                        EditMes1.SetBuff(g_talk_override_file.Data());
+                        g_talk_override_on = true;
+                        TalkMesNo = 0;
+                    }
+                }
+
                 TalkMesMake = EditMes1.MakeMesWin(TalkMesNo);
             }
 

@@ -115,6 +115,8 @@ struct ChroniclePlayerTuning {
 const ChroniclePlayerTuning &ChroniclePlayerTuningGet();
 void ClearChroniclePlayerTuning(std::string_view owner);
 void ResetChroniclePlayerTuningForTests();
+// Replaces the runtime's mod load order for the one-owner claims (later mod wins); an empty call restores the real order.
+void SetChronicleModLoadOrderForTests(std::vector<std::string> order);
 // Plain getters for the PS2 sources, which forward-declare them under PORT.
 float ChroniclePlayerGaugeRefillScale();
 float ChroniclePlayerThirstDrainScale();
@@ -155,6 +157,8 @@ void ChronicleNativeItemPickedUp(int item_no, int count, int character = -1, int
 void ResetChronicleItemsForTests();
 void ResetChronicleWeaponsForTests();
 void ResetChronicleCharactersForTests();
+// A test stands the town's walking character (0 Toan .. 5 Osmond) as the model loaded for the town.
+void SetChronicleTownWalkerForTests(int character);
 void ResetChronicleDungeonsForTests();
 void ResetChronicleLocationsForTests();
 void ResetChronicleSignatureForTests();

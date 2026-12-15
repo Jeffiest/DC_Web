@@ -851,6 +851,12 @@ struct LuaMod::Impl {
         return found->supported;
     }
 
+    bool EventAvailable(std::string_view name) const {
+        return std::ranges::any_of(EventCatalog(), [&](const EventSpec &event) {
+            return event.name == name && (event.games == "both" || event.games == config.game_id);
+        });
+    }
+
     Json CapabilityList() const {
         Json result = Json::array();
         for (const ApiOperationSpec &operation : ApiCatalog()) {
@@ -2920,6 +2926,11 @@ struct LuaMod::Impl {
             const std::string requested = arguments[0].get<std::string>();
             const ApiOperationSpec *target = FindApiOperation(requested);
             if (target == nullptr) {
+                // An event this game fires counts as supported, so a mod can detect it before it subscribes.
+                if (EventAvailable(requested)) {
+                    return {ApiCallStatus::Ok,
+                            {{"path", requested}, {"supported", true}, {"status", "supported"}, {"reason", ""}}, {}};
+                }
                 return {ApiCallStatus::Unsupported, nullptr, "unknown API operation"};
             }
             std::string target_reason;
@@ -3424,9 +3435,13 @@ struct LuaMod::Impl {
         const char *path = luaL_checklstring(lua, 1, &length);
         std::string reason;
         const ApiOperationSpec *operation = FindApiOperation(std::string_view(path, length));
-        const bool supported = self != nullptr && operation != nullptr && self->Capability(std::string_view(path, length), reason);
+        bool supported = self != nullptr && operation != nullptr && self->Capability(std::string_view(path, length), reason);
+        if (operation == nullptr && self != nullptr && self->EventAvailable(std::string_view(path, length))) {
+            supported = true; // an event this game fires
+            reason.clear();
+        }
         lua_pushboolean(lua, supported);
-        if (operation == nullptr) reason = "unknown API operation";
+        if (operation == nullptr && !supported) reason = "unknown API operation";
         lua_pushlstring(lua, reason.data(), reason.size());
         return 2;
     }

@@ -4,16 +4,19 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "dun/gameloop.hpp"
 #include "dungeonmap.hpp"
 #include "itemdata.hpp"
+#include "main.hpp"
 #include "moonmod/chronicle_adapter.hpp"
 #include "moonmod/dungeonmap_layout.hpp"
 #include "moonmod/game_hooks.hpp"
 #include "monstorunit.hpp"
 #include "savedata.hpp"
+#include "shot_freefuncs.hpp"
 #include "userstatus.hpp"
 
 namespace dc::game {}
@@ -787,4 +790,402 @@ TEST(MoonModDungeonsApi, SetExitsKeepsTownBehindTheShrines) {
     EXPECT_EQ(config.api_handler("a", *enter, moonmod::Json::array({{{"floor_id", 1}, {"x", 3}}})).status, moonmod::ApiCallStatus::InvalidArgument);
     EXPECT_EQ(config.api_handler("a", *enter, moonmod::Json::array({{{"floor_id", 1}, {"room", 3}}})).status, moonmod::ApiCallStatus::InvalidArgument);
     EXPECT_EQ(config.api_handler("a", *enter, moonmod::Json::array({{{"floor_id", 1}}})).status, moonmod::ApiCallStatus::Failed);
+}
+
+// ---- Enhanced port engine ops (plan/ENGINE_OPS.md): chests, circles, clown, floor unlock, fountain, funds ----
+namespace {
+moonmod::ApiCallResult CallOp(moonmod::RuntimeConfig &config, const char *mod, const char *path, const moonmod::Json &request) {
+    const moonmod::ApiOperationSpec *op = moonmod::FindApiOperation(path);
+    EXPECT_NE(op, nullptr) << path;
+    if (op == nullptr) return {};
+    return config.api_handler(mod, *op, request.is_null() ? moonmod::Json::array() : moonmod::Json::array({request}));
+}
+} // namespace
+
+TEST(MoonModDungeonsApi, ChestsSetChangesContentsSizeAndTrapOnTheNextBuildOnly) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const auto call = [&](const moonmod::Json &request) { return CallOp(config, "test.chests-set", "dungeons.chests_set", request); };
+    EXPECT_EQ(call({{"chests", moonmod::Json::array()}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"chests", moonmod::Json::array({{{"index", DNG_BOX_MAX}}})}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"chests", moonmod::Json::array({{{"index", 0}, {"trap", 6}}})}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"chests", moonmod::Json::array({{{"index", 0}, {"item", 0}}})}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"chests", moonmod::Json::array({{{"index", 0}}, {{"index", 0}}})}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"chests", moonmod::Json::array({{{"index", 0}, {"bogus", 1}}})}}).status, moonmod::ApiCallStatus::InvalidArgument);
+
+    auto map = std::make_unique<CDungeonMap>();
+    for (auto &event : map->events) event.kind = DNG_EVENT_NONE;
+    for (auto &box : map->boxes) box.used = 0;
+    map->box_num = 0;
+    for (int i = 0; i < 3; ++i) {
+        float pos[4] = {40.0f * i, 0.0f, 0.0f, 1.0f};
+        ASSERT_GE(map->SetTreasureBox(pos, ITEM_ATTACH_START + 1, TREASURE_BOX_SMALL, 0), 0);
+    }
+    const moonmod::ApiCallResult set = call({{"chests", moonmod::Json::array({{{"index", 0}, {"item", ITEM_ATTACH_START + 2}, {"large", true}, {"trap", 5}},
+                                                                           {{"index", 1}, {"trap", 3}}})}});
+    ASSERT_EQ(set.status, moonmod::ApiCallStatus::Ok) << set.message;
+    moonmod::ChronicleFloorEventsBuilt(map.get());
+    EXPECT_EQ(map->boxes[0].item_no, ITEM_ATTACH_START + 2);
+    EXPECT_EQ(map->boxes[0].kind, TREASURE_BOX_LARGE);
+    EXPECT_EQ(map->boxes[0].trap_no, 5);
+    EXPECT_EQ(map->boxes[1].trap_no, 0); // a small chest has no trap
+    EXPECT_EQ(map->boxes[2].item_no, ITEM_ATTACH_START + 1);
+    map->boxes[0].item_no = 7;
+    moonmod::ChronicleFloorEventsBuilt(map.get()); // held for one build only
+    EXPECT_EQ(map->boxes[0].item_no, 7);
+}
+
+TEST(MoonModDungeonsApi, ChestsSetIsReleasedWhenTheModUnloads) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    ASSERT_EQ(CallOp(config, "test.owner", "dungeons.chests_set",
+                     {{"chests", moonmod::Json::array({{{"index", 0}, {"item", ITEM_ATTACH_START + 2}}})}}).status, moonmod::ApiCallStatus::Ok);
+    ASSERT_TRUE(config.api_owner_unloaded);
+    config.api_owner_unloaded("test.owner");
+    auto map = std::make_unique<CDungeonMap>();
+    for (auto &event : map->events) event.kind = DNG_EVENT_NONE; // a bare map's events are not empty (else "ivent buffer over")
+    for (auto &box : map->boxes) box.used = 0;
+    map->box_num = 0;
+    float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    ASSERT_GE(map->SetTreasureBox(pos, ITEM_ATTACH_START + 1, TREASURE_BOX_SMALL, 0), 0);
+    moonmod::ChronicleFloorEventsBuilt(map.get());
+    EXPECT_EQ(map->boxes[0].item_no, ITEM_ATTACH_START + 1);
+}
+
+// A request queued for one floor does not land on another dungeon's floor, nor survive a session reset.
+TEST(MoonModDungeonsApi, QueuedFloorEditsAreDroppedForAnotherFloorAndOnSessionReset) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const auto make_map = [] {
+        auto map = std::make_unique<CDungeonMap>();
+        for (auto &event : map->events) event.kind = DNG_EVENT_NONE;
+        for (auto &box : map->boxes) box.used = 0;
+        map->box_num = 0;
+        float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        EXPECT_GE(map->SetTreasureBox(pos, ITEM_ATTACH_START + 1, TREASURE_BOX_SMALL, 0), 0);
+        return map;
+    };
+    CUserStatus status{};
+    CUserStatus *previous_status = UserStatus;
+    const int previous_mode = mode;
+    const s32 previous_dungeon = selectMapNo;
+    UserStatus = &status;
+    mode = GAME_MODE_DUNGEON;
+    selectMapNo = 2;
+    status.cur_floor = 3;
+    const moonmod::Json chest = {{"chests", moonmod::Json::array({{{"index", 0}, {"item", ITEM_ATTACH_START + 2}}})}};
+    ASSERT_EQ(CallOp(config, "test.tag", "dungeons.chests_set", chest).status, moonmod::ApiCallStatus::Ok);
+    // another dungeon's floor is built: nothing applies, and the request is gone
+    selectMapNo = 4;
+    status.cur_floor = 1;
+    auto other = make_map();
+    moonmod::ChronicleFloorEventsBuilt(other.get());
+    EXPECT_EQ(other->boxes[0].item_no, ITEM_ATTACH_START + 1);
+    selectMapNo = 2;
+    status.cur_floor = 3;
+    auto same = make_map();
+    moonmod::ChronicleFloorEventsBuilt(same.get());
+    EXPECT_EQ(same->boxes[0].item_no, ITEM_ATTACH_START + 1);
+    // the same floor keeps it; a session reset drops it
+    ASSERT_EQ(CallOp(config, "test.tag", "dungeons.chests_set", chest).status, moonmod::ApiCallStatus::Ok);
+    auto kept = make_map();
+    moonmod::ChronicleFloorEventsBuilt(kept.get());
+    EXPECT_EQ(kept->boxes[0].item_no, ITEM_ATTACH_START + 2);
+    ASSERT_EQ(CallOp(config, "test.tag", "dungeons.chests_set", chest).status, moonmod::ApiCallStatus::Ok);
+    moonmod::ChronicleSessionReset();
+    auto after = make_map();
+    moonmod::ChronicleFloorEventsBuilt(after.get());
+    EXPECT_EQ(after->boxes[0].item_no, ITEM_ATTACH_START + 1);
+    UserStatus = previous_status;
+    mode = previous_mode;
+    selectMapNo = previous_dungeon;
+}
+
+TEST(MoonModDungeonsApi, CirclesSetChangesTheEffectOfPlacedCircles) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const auto call = [&](const moonmod::Json &request) { return CallOp(config, "test.circles", "dungeons.circles_set", request); };
+    EXPECT_EQ(call({{"circles", moonmod::Json::array({{{"index", 3}, {"effect", 1}}})}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"circles", moonmod::Json::array({{{"index", 0}, {"effect", 10}}})}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    auto map = std::make_unique<CDungeonMap>();
+    map->initTrapCircle();
+    float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    map->SetupTrapCircle(pos);
+    ASSERT_EQ(call({{"circles", moonmod::Json::array({{{"index", 0}, {"effect", 6}}, {{"index", 1}, {"effect", 2}}})}}).status, moonmod::ApiCallStatus::Ok);
+    moonmod::ChronicleFloorEventsBuilt(map.get());
+    EXPECT_EQ(map->trap_circle[0].kind, 6);
+    EXPECT_EQ(map->trap_circle[1].state, 0); // no circle there: skipped
+}
+
+TEST(MoonModDungeonsApi, ClownRewardsReplaceBothOffersAndGiveTheGamesBack) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const auto call = [&](const moonmod::Json &request) { return CallOp(config, "test.clown", "dungeons.clown_rewards_set", request); };
+    EXPECT_EQ(call({{"big", "x"}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"small", moonmod::Json::array()}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    int big = 11, small = 22;
+    moonmod::ChronicleClownRewards(&big, &small);
+    EXPECT_EQ(big, 11);
+    ASSERT_EQ(call({{"big", ITEM_ATTACH_START + 2}}).status, moonmod::ApiCallStatus::Ok);
+    moonmod::ChronicleClownRewards(&big, &small);
+    EXPECT_EQ(big, ITEM_ATTACH_START + 2);
+    EXPECT_EQ(small, 22); // the list left out is the game's
+    EXPECT_EQ(CallOp(config, "test.other", "dungeons.clown_rewards_set", {{"big", ITEM_ATTACH_START + 1}}).status, moonmod::ApiCallStatus::Failed);
+    config.api_owner_unloaded("test.clown");
+    big = 11;
+    moonmod::ChronicleClownRewards(&big, &small);
+    EXPECT_EQ(big, 11);
+}
+
+TEST(MoonModDungeonsApi, DeepestFloorSetMovesTheFloorMenuUnlock) {
+    ResetDungeons reset_dungeons;
+    CSaveData *previous_save = SaveData;
+    auto save = std::make_unique<CSaveData>();
+    save->Initialize();
+    SaveData = save.get();
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const auto call = [&](const moonmod::Json &request) { return CallOp(config, "test.floor", "dungeons.deepest_floor_set", request); };
+    EXPECT_EQ(call({{"dungeon", 7}, {"floor", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"dungeon", 0}, {"floor", 15}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(call({{"dungeon", 0}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    const moonmod::ApiCallResult set = call({{"dungeon", 0}, {"floor", 14}});
+    ASSERT_EQ(set.status, moonmod::ApiCallStatus::Ok) << set.message;
+    EXPECT_EQ(SaveData->GetDngStatus()->floor_reached[0], 14);
+    EXPECT_EQ(call({{"dungeon", 6}, {"floor", 99}}).status, moonmod::ApiCallStatus::Ok);
+    SaveData = previous_save;
+}
+
+TEST(MoonModDungeonsApi, FountainBoneDoorAndCircleFundsRulesAreOwnedAndReleased) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    EXPECT_FALSE(moonmod::ChronicleFountainHealOff());
+    EXPECT_EQ(CallOp(config, "test.rules", "dungeons.fountain_heal_set", {{"enabled", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    ASSERT_EQ(CallOp(config, "test.rules", "dungeons.fountain_heal_set", {{"enabled", false}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleFountainHealOff());
+    EXPECT_EQ(CallOp(config, "test.other", "dungeons.fountain_heal_set", {{"enabled", false}}).status, moonmod::ApiCallStatus::Failed);
+
+    EXPECT_EQ(CallOp(config, "test.rules", "dungeons.bone_door_rule_set", {{"open_with", "circle"}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    ASSERT_EQ(CallOp(config, "test.rules", "dungeons.bone_door_rule_set", {{"open_with", "square"}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleBoneDoorSquare());
+
+    EXPECT_EQ(CallOp(config, "test.rules", "dungeons.funds_circle_multiplier_set", {{"up", 11}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 1.2f);
+    ASSERT_EQ(CallOp(config, "test.rules", "dungeons.funds_circle_multiplier_set", {{"up", 2.0}, {"down", 0.5}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 2.0f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsDown(), 0.5f);
+
+    config.api_owner_unloaded("test.rules");
+    EXPECT_FALSE(moonmod::ChronicleFountainHealOff());
+    EXPECT_FALSE(moonmod::ChronicleBoneDoorSquare());
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 1.2f);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsDown(), 0.2f);
+}
+
+// fountain_heal_set: enabled = false leaves the thirst refill; thirst = false stops the whole tick (PNACH RS-76).
+TEST(MoonModDungeonsApi, FountainOffWithThirstFalseStopsHpAndWater) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    EXPECT_EQ(CallOp(config, "test.fountain", "dungeons.fountain_heal_set", {{"enabled", false}, {"thirst", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(CallOp(config, "test.fountain", "dungeons.fountain_heal_set", {{"enabled", false}, {"x", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+
+    auto map = std::make_unique<CDungeonMap>();
+    for (auto &cell : map->cells) cell.parts_no = -1;
+    map->cells[1 + 1 * DNG_GRID].parts_no = 0;
+    map->parts[0].heal_on = 1;
+    map->parts[0].heal_pos[0] = map->parts[0].heal_pos[2] = 0.0f;
+    map->parts[0].heal_pos[1] = 100.0f;
+    map->parts[0].heal_width = map->parts[0].heal_depth = 100.0f;
+    CDungeonMap *previous_map = NowDngMap;
+    NowDngMap = map.get();
+    CUserStatus status{};
+    CUserStatus *previous_status = UserStatus;
+    UserStatus = &status;
+    status.cur_chara = 0;
+    status.max_hp[0] = 100;
+    status.hp[0] = 50;
+    status.water_max[0] = 100.0f;
+    status.water_now[0] = 10.0f;
+    CharaMain.pos[0] = 160.0f;
+    CharaMain.pos[1] = 0.0f;
+    CharaMain.pos[2] = 160.0f;
+
+    ASSERT_EQ(CallOp(config, "test.fountain", "dungeons.fountain_heal_set", {{"enabled", false}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FALSE(moonmod::ChronicleFountainThirstOff());
+    HealingWater();
+    EXPECT_EQ(status.hp[0], 50);                // no HP
+    EXPECT_GT(status.drink_next[0], 10);        // water still refills
+    status.drink_next[0] = 0;
+    status.drink_step[0] = 0;
+    status.water_now[0] = 10.0f;
+    ASSERT_EQ(CallOp(config, "test.fountain", "dungeons.fountain_heal_set", {{"enabled", false}, {"thirst", false}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleFountainThirstOff());
+    for (int i = 0; i < 30; ++i) HealingWater();
+    EXPECT_EQ(status.hp[0], 50);
+    EXPECT_EQ(status.drink_next[0], 0);          // no water either
+    EXPECT_FLOAT_EQ(status.water_now[0], 10.0f);
+    config.api_owner_unloaded("test.fountain");
+    EXPECT_FALSE(moonmod::ChronicleFountainThirstOff());
+    UserStatus = previous_status;
+    NowDngMap = previous_map;
+}
+
+TEST(MoonModDungeonsApi, ReturnToTitleAndLeaveNeedAPlace) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const int previous_mode = mode;
+    mode = GAME_MODE_TITLE;
+    EXPECT_EQ(CallOp(config, "test.title", "game.return_to_title", moonmod::Json()).status, moonmod::ApiCallStatus::Failed);
+    EXPECT_EQ(CallOp(config, "test.title", "dungeons.leave", moonmod::Json()).status, moonmod::ApiCallStatus::Failed);
+    EXPECT_EQ(CallOp(config, "test.title", "game.return_to_title", {{"x", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    mode = GAME_MODE_EDIT;
+    NextMapNo = -1;
+    EXPECT_EQ(CallOp(config, "test.title", "game.return_to_title", moonmod::Json()).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleTakeReturnToTitle());
+    EXPECT_FALSE(moonmod::ChronicleTakeReturnToTitle()); // taken once
+    mode = previous_mode;
+}
+
+TEST(MoonModDungeonsApi, MessageBoxTakesColourEscapesAndCountsItsFrames) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    const int previous_mode = mode;
+    mode = GAME_MODE_DUNGEON;
+    EXPECT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", ""}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "hi"}, {"ms", 5}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "^YHello^W {x}\nline"}, {"ms", 100}}).status, moonmod::ApiCallStatus::Ok);
+    std::string text;
+    ASSERT_TRUE(moonmod::ChronicleMessageBoxText(text));
+    EXPECT_EQ(text, "{yellow}Hello{white} {{x}\nline");
+    for (int i = 0; i < 5; ++i) moonmod::ChronicleMessageBoxShown(); // 100 ms = 6 frames at 60 Hz
+    EXPECT_TRUE(moonmod::ChronicleMessageBoxUp());
+    moonmod::ChronicleMessageBoxShown();
+    EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
+    // The time is real time: two 50 ms draws (a 20 Hz draw rate) end a 100 ms box.
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "slow"}, {"ms", 100}}).status, moonmod::ApiCallStatus::Ok);
+    moonmod::ChronicleMessageBoxShown(50.0f);
+    EXPECT_TRUE(moonmod::ChronicleMessageBoxUp());
+    moonmod::ChronicleMessageBoxShown(50.0f);
+    EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
+    // ui.message_box_close takes down the caller's own box only; a session reset takes any.
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "x"}, {"ms", 5000}}).status, moonmod::ApiCallStatus::Ok);
+    ASSERT_EQ(CallOp(config, "test.other", "ui.message_box_close", moonmod::Json()).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleMessageBoxUp());
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box_close", moonmod::Json()).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "x"}, {"ms", 5000}}).status, moonmod::ApiCallStatus::Ok);
+    moonmod::ChronicleSessionReset();
+    EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
+    ASSERT_EQ(CallOp(config, "test.box", "ui.message_box", {{"text", "again"}}).status, moonmod::ApiCallStatus::Ok);
+    config.api_owner_unloaded("test.box");
+    EXPECT_FALSE(moonmod::ChronicleMessageBoxUp());
+    mode = previous_mode;
+}
+
+// ---- Combat group: limit zones, pad word, battle-BGM rule, Lamb thresholds ----
+TEST(MoonModDungeonsApi, LimitZoneSetAndGetRoundTripTheSavedTableAndRefuseBadZones) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    CSaveData *const previous_save = SaveData;
+    SaveData = nullptr;
+    EXPECT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_get", {{"dungeon", 1}, {"floor", 4}}).status, moonmod::ApiCallStatus::Failed);
+    auto save = std::make_unique<CSaveData>();
+    save->Initialize();
+    SaveData = save.get();
+    EXPECT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_set", {{"dungeon", 6}, {"floor", 4}, {"zone", 0}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_set", {{"dungeon", 1}, {"floor", 25}, {"zone", 0}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_set", {{"dungeon", 1}, {"floor", 4}, {"zone", 7}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_set", {{"dungeon", 1}, {"floor", 4}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_get", {{"dungeon", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    for (const int zone : {0, 5, 10, 11}) {
+        const moonmod::ApiCallResult set = CallOp(config, "test.zone", "dungeons.limit_zone_set", {{"dungeon", 1}, {"floor", 4}, {"zone", zone}});
+        ASSERT_EQ(set.status, moonmod::ApiCallStatus::Ok) << set.message;
+        EXPECT_EQ(set.value.at("zone"), zone);
+        const moonmod::ApiCallResult get = CallOp(config, "test.zone", "dungeons.limit_zone_get", {{"dungeon", 1}, {"floor", 4}});
+        ASSERT_EQ(get.status, moonmod::ApiCallStatus::Ok) << get.message;
+        EXPECT_EQ(get.value.at("zone"), zone);
+    }
+    // 255 is "none" and is stored as -1; the previous value comes back
+    const moonmod::ApiCallResult none = CallOp(config, "test.zone", "dungeons.limit_zone_set", {{"dungeon", 1}, {"floor", 4}, {"zone", 255}});
+    ASSERT_EQ(none.status, moonmod::ApiCallStatus::Ok) << none.message;
+    EXPECT_EQ(none.value.at("zone"), -1);
+    EXPECT_EQ(none.value.at("previous"), 11);
+    EXPECT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_get", {{"dungeon", 1}, {"floor", 4}}).value.at("zone"), -1);
+    // another floor is untouched
+    ASSERT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_set", {{"dungeon", 2}, {"floor", 0}, {"zone", 3}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_EQ(CallOp(config, "test.zone", "dungeons.limit_zone_get", {{"dungeon", 1}, {"floor", 0}}).value.at("zone"), -1);
+    SaveData = previous_save;
+}
+
+TEST(MoonModDungeonsApi, PadGetReportsTheGamesPadWordAndTakesNoArguments) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    EXPECT_EQ(CallOp(config, "test.pad", "input.pad_get", {{"x", 1}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    const moonmod::ApiCallResult pad = CallOp(config, "test.pad", "input.pad_get", moonmod::Json());
+    ASSERT_EQ(pad.status, moonmod::ApiCallStatus::Ok) << pad.message;
+    EXPECT_TRUE(pad.value.at("buttons").is_number_integer());
+    EXPECT_TRUE(pad.value.at("on").is_number_integer());
+    EXPECT_TRUE(pad.value.at("down").is_number_integer());
+    EXPECT_EQ(pad.value.at("buttons"), pad.value.at("on"));
+}
+
+TEST(MoonModDungeonsApi, BattleBgmRuleIsOwnedReleasedAndOffByDefault) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    EXPECT_FALSE(moonmod::ChronicleBattleBgmCrossfadeSkip());
+    EXPECT_EQ(CallOp(config, "test.bgm", "dungeons.battle_bgm_rule_set", {{"crossfade", "never"}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    EXPECT_EQ(CallOp(config, "test.bgm", "dungeons.battle_bgm_rule_set", {{"crossfade", true}}).status, moonmod::ApiCallStatus::InvalidArgument);
+    ASSERT_EQ(CallOp(config, "test.bgm", "dungeons.battle_bgm_rule_set", {{"crossfade", "last_floor_only"}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_TRUE(moonmod::ChronicleBattleBgmCrossfadeSkip());
+    EXPECT_EQ(CallOp(config, "test.other", "dungeons.battle_bgm_rule_set", {{"crossfade", "last_floor_only"}}).status, moonmod::ApiCallStatus::Failed);
+    ASSERT_EQ(CallOp(config, "test.bgm", "dungeons.battle_bgm_rule_set", {{"crossfade", "default"}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FALSE(moonmod::ChronicleBattleBgmCrossfadeSkip());
+    ASSERT_EQ(CallOp(config, "test.bgm", "dungeons.battle_bgm_rule_set", {{"crossfade", "last_floor_only"}}).status, moonmod::ApiCallStatus::Ok);
+    config.api_owner_unloaded("test.bgm");
+    EXPECT_FALSE(moonmod::ChronicleBattleBgmCrossfadeSkip());
+}
+
+TEST(MoonModDungeonsApi, LambThresholdGettersReturnRetailUnlessSet) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    EXPECT_DOUBLE_EQ(moonmod::ChronicleLambTransformThreshold(0.2), 0.2);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleLambStatsThreshold(0.2f), 0.2f);
+    ASSERT_EQ(CallOp(config, "test.lamb", "game.constants_set", {{"lamb_wolf_threshold", 0.5}, {"lamb_human_threshold", 0.35}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_DOUBLE_EQ(moonmod::ChronicleLambTransformThreshold(0.2), 0.5);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleLambStatsThreshold(0.2f), 0.35f);
+    config.api_owner_unloaded("test.lamb");
+    EXPECT_DOUBLE_EQ(moonmod::ChronicleLambTransformThreshold(0.2), 0.2);
+}
+
+// The typed trap-money op and game.constants_set trap_money_multiplier are one storage: the last write wins and an unload
+// removes the owner's (a single owner here, so the last write wins).
+TEST(MoonModDungeonsApi, CircleFundsUpSharesTheTrapMoneyConstant) {
+    ResetDungeons reset_dungeons;
+    moonmod::RuntimeConfig config;
+    moonmod::ConfigureChronicleApi(config);
+    ASSERT_EQ(CallOp(config, "test.rules", "dungeons.funds_circle_multiplier_set", {{"up", 2.0}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleFundsCircleBonus(1.2f), 2.0f);
+    const moonmod::ApiCallResult constants = CallOp(config, "test.rules", "game.constants_set", {{"xiao_fp_height", 5.0}});
+    ASSERT_EQ(constants.status, moonmod::ApiCallStatus::Ok);
+    EXPECT_DOUBLE_EQ(constants.value.at("trap_money_multiplier").get<double>(), 2.0);
+    ASSERT_EQ(CallOp(config, "test.rules", "game.constants_set", {{"trap_money_multiplier", 3.0}}).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 3.0f);
+    // the typed op gives back only what it set: the mod's own game.constants_set value stays
+    ASSERT_EQ(CallOp(config, "test.rules", "dungeons.funds_circle_multiplier_set", moonmod::Json::object()).status, moonmod::ApiCallStatus::Ok);
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 3.0f);
+    config.api_owner_unloaded("test.rules");
+    EXPECT_FLOAT_EQ(moonmod::ChronicleCircleFundsUp(), 1.2f);
 }

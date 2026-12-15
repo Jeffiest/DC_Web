@@ -533,9 +533,15 @@ namespace {
 /**
  * Starts a map event and copies an optional source camera into the event camera.
  */
-int RunEvent(int event_no, CCamera *camera) {
+int RunEvent(int event_no, CCamera *camera, bool map_start = false) {
     sceVu0FVECTOR position;
     sceVu0FVECTOR reference;
+
+    // MoonFactory: party.town_ally_rules_set event_blocks -- an event a walking ally may not start (here, now).
+    // (not for the map's own start event: a block without a program means "walk-triggered events", and the map comes up)
+    if (!map_start && moonmod::ChronicleTownEventBlocked(event_no, EdInteriorFlag != 0 ? EdInteriorName : "")) {
+        return 0;
+    }
 
     if (start_event_no > 0 && simple_event == 0) {
         return 0;
@@ -583,6 +589,11 @@ void RunSystemEvent(int event_no, CCamera *camera) {
  */
 int FadeOutToEvent(int event_no, int level) {
     if (EdDebugEventEnable == 0) {
+        return 0;
+    }
+
+    // MoonFactory: party.town_ally_rules_set fade_events -- a walking ally starts none of the walk's queued events.
+    if (!moonmod::ChronicleTownAllyAllows(moonmod::kTownAllyFadeEvents)) {
         return 0;
     }
 
@@ -968,9 +979,9 @@ void EditInitFinish(bool resumed) {
     int event_no = StartEventNo;
 
     if (event_no < 0) {
-        RunEvent(128, nullptr);
+        RunEvent(128, nullptr, true);
     } else {
-        RunEvent(event_no, nullptr);
+        RunEvent(event_no, nullptr, true);
     }
 
     StartEventNo = -1;
@@ -1291,6 +1302,7 @@ int EditInit(void * /*param*/) {
     }
 
     EdMesBuffer.Alloc((mes_size >> 4) + 1);
+    EdTalkOverrideAbandon(); // MoonFactory: the map's own message file is in; an override left by a cut-off talk is stale
     EditMes1.SetBuff(talk_mes);
     DialogNpcSetMessageFile(talk_loaded ? mes_path.data() : "");
     EdMesBuffer.Align64();
@@ -2515,11 +2527,11 @@ void EdDrawForDoorway(const float eye[3], const float ref[3]) {
         NowCamera->pos[i] = eye[i];
         NowCamera->ref[i] = ref[i];
     }
-    EdSetLightParam(NowTime, edit_mode_lighting, EditMapInfo, SkyBackFrame);
+    EdSetLightParam(moonmod::ChronicleClockLightTime(NowTime), edit_mode_lighting, EditMapInfo, SkyBackFrame);
     MGClearScreen(static_cast<u_char>(mgBackColor[0]), static_cast<u_char>(mgBackColor[1]),
                   static_cast<u_char>(mgBackColor[2]), 0x80);
     if (draw_sky != 0) {
-        EdDrawSky(NowTime, SkyFrame, SunFrame, SkyBackFrame, NowCamera, EditMapInfo->sky_follow);
+        EdDrawSky(moonmod::ChronicleClockLightTime(NowTime), SkyFrame, SunFrame, SkyBackFrame, NowCamera, EditMapInfo->sky_follow);
     }
     pEditGround->EditAreaClip(NowCamera, -1.0f);
     TexManager.ReloadTexture(Vif1Packet, 1);
@@ -2559,7 +2571,7 @@ void EditMainDraw() {
         if (EdDrawOffMap == 0) {
             const auto sky_base_start = draw_trace.Start();
             if (draw_sky != 0) {
-                EdDrawSky(NowTime, SkyFrame, SunFrame, SkyBackFrame, NowCamera, EditMapInfo->sky_follow);
+                EdDrawSky(moonmod::ChronicleClockLightTime(NowTime), SkyFrame, SunFrame, SkyBackFrame, NowCamera, EditMapInfo->sky_follow);
             }
 
             TexManager.ReloadTexture(Vif1Packet, 1);
@@ -3642,7 +3654,7 @@ void MainEditMode() {
         MGSetPLight(EdEventInfo.light_direction, EdEventInfo.light_color);
         MGSetAmbient(EdEventInfo.ambient_color);
     } else {
-        EdSetLightParam(NowTime, edit_mode_lighting, EditMapInfo, SkyBackFrame);
+        EdSetLightParam(moonmod::ChronicleClockLightTime(NowTime), edit_mode_lighting, EditMapInfo, SkyBackFrame);
     }
 
     pEditGround->StepWater();
@@ -3903,6 +3915,22 @@ void TalkMode() {
     }
 }
 
+namespace {
+
+// MoonFactory: party.town_ally_rules_set house_doors -- may the walker use the door of Georama plot parts_no.
+bool TownAllyMayUseDoor(int parts_no) {
+    if (!moonmod::ChronicleTownAllyDoorsLimited()) {
+        return true;
+    }
+    EDITPARTS_INFO *plot_info = parts_no >= 0 ? EditPartsInfo.GetPartsInfo(parts_no) : nullptr;
+    if (plot_info == nullptr) {
+        return true; // not a house of the Georama
+    }
+    return moonmod::ChronicleTownAllyDoorOpen((plot_info->completion_flags & 1) != 0, EditPartsInfo.CheckComplete(parts_no) != 0);
+}
+
+} // namespace
+
 /**
  * Steps a running editor event, and follows it into whatever it asks for: a
  * building, a dungeon, the menu, or the camera it wants to look through.
@@ -3936,7 +3964,8 @@ void EventMode() {
             GameMode = ED_MODE_TALK;
             break;
         case ED_EVENT_RETURN_FISHING:
-            GameMode = ED_MODE_FISHING;
+            // MoonFactory: party.town_ally_rules_set fishing; game.fishing.started.
+            GameMode = moonmod::ChronicleFishingStarts() ? ED_MODE_FISHING : ED_MODE_WALK;
             break;
         default:
             GameMode = ED_MODE_WALK;
@@ -4191,11 +4220,15 @@ void MoveChara() {
                 } else if (dungeon == -2) {
                     RunEvent(130, &MainCamera);
                 }
-            } else if (EdPadDown(0x40, 1) != 0 && EdCheckViewMode() == 0 && key_lock == 0) {
+            } else if (EdPadDown(0x40, 1) != 0 && EdCheckViewMode() == 0 && key_lock == 0 &&
+                       TownAllyMayUseDoor(param->parts_no)) {
                 ED_EVENT_POINT *point = param->point;
 
                 if (point->minimum_progress > 0) {
-                    RunEvent(EdInitGotoInterior(&EdEventInfo, param), NowCamera);
+                    // MoonFactory: an event_blocks entry without a program refuses before the door's side effects run
+                    if (!moonmod::ChronicleTownEventBlocked(-1, EdInteriorFlag != 0 ? EdInteriorName : "")) {
+                        RunEvent(EdInitGotoInterior(&EdEventInfo, param), NowCamera);
+                    }
                 } else {
                     GotoInterior(point->destination, param->parts_no, point->side, param, -1);
                 }

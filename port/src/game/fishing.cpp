@@ -1,4 +1,5 @@
 #include "fishing.hpp"
+#include "moonmod/game_hooks.hpp"
 
 #include <libgraph.h>
 #include <libvu0.h>
@@ -143,6 +144,11 @@ void FishingLoadFish(int spot, CDataAlloc2<1> *alloc, int slot) {
 
     if (spot == 3) {
         draw_under_water = 0;
+    }
+
+    // MoonFactory: fishing.visible_set -- the fish of this water are drawn.
+    if (moonmod::ChronicleFishVisible(MapNo, spot)) {
+        draw_under_water = 1;
     }
 
     Fish = new (reinterpret_cast<u_long128 *>(alloc->Alloc(0xD8C))) CFish[6];

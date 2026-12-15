@@ -1480,6 +1480,21 @@ int BattleMenuCharaKey() {
 
                         break;
                     }
+                    case BATTLE_MENU_MODE_TOWN: {
+                        // MoonFactory: party.town_menu_rule_set -- the Allies page in town walks as the one picked, when
+                        // recruited and the area allows; else the game's error beep.
+                        bool switched = false;
+
+                        for (int i = 0; i < MenuChara.slot_count && !switched; i++) {
+                            if (SysChara[i].place == 0) {
+                                switched = moonmod::ChronicleTownMenuSelect(SysChara[i].chara);
+                                break;
+                            }
+                        }
+
+                        ComMenuSePlay(switched ? MENU_SOUND_CONFIRM : MENU_SOUND_REFUSE);
+                        break;
+                    }
                     default:
                         ComMenuSePlay(MENU_SOUND_REFUSE);
                         break;
@@ -7218,6 +7233,9 @@ int ItemMenuMainKey() {
                             } else {
                                 int chara = ItemMenuMode.chara;
                                 int result = ItemUseFunc(BtlMenuStatusPt, BtlHaveItemPt->item_no, chara, ITEM_USE_ON_CHARA, nullptr);
+                                if (result != 0) {
+                                    moonmod::MoonModNoteNativeItemUse(BtlHaveItemPt->item_no, chara); // MoonFactory: game.item_used native=true
+                                }
                                 int sounds[4] = {2, 1, 0x18, -1};
                                 int sound = 0;
 
@@ -9555,6 +9573,7 @@ int MenuMoveKey() {
                                     switch (EscapeDungeonMode()) {
                                         case ESCAPE_DNG_POWDER:
                                             BtlMenuStatusPt->LostItem(ITEM_ESCAPE_POWDER);
+                                            moonmod::ChronicleLeftByEscape("item"); // MoonFactory: game.dungeon.left_by_escape
                                             break;
                                         case ESCAPE_DNG_PAY: {
                                             u16   money = 0;
@@ -9569,9 +9588,11 @@ int MenuMoveKey() {
                                                 status->money += -half;
                                             }
 
+                                            moonmod::ChronicleLeftByEscape("menu"); // MoonFactory: game.dungeon.left_by_escape
                                             break;
                                         }
                                         default:
+                                            moonmod::ChronicleLeftByEscape("menu"); // MoonFactory: game.dungeon.left_by_escape
                                             break;
                                     }
 

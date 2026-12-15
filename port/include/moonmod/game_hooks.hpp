@@ -1,5 +1,9 @@
 #pragma once
 
+#include <optional>
+#include <string>
+#include <string_view>
+
 /**
  * @file
  * The MoonFactory hooks the game's units call (port/src/game), defined by the adapter and its helpers in
@@ -214,9 +218,84 @@ bool  ChronicleBackroomEntranceAsk();
 void  RestoreBackroomKey();
 float ApplyChroniclePlayerDamageFormula(float damage, int character, int weapon_id);
 
+// game.return_to_title: true once, on the frame after a mod asked to go back to the title screen. The main loop leaves
+// the town or dungeon as it does for the pause menu's Quit.
+bool ChronicleTakeReturnToTitle();
+
+// MoonFactory engine ops (combat group): dungeons.fountain_heal_set (the fountain gives no HP), dungeons.bone_door_rule_set
+// (a key-locked shortcut door opens to Square), dungeons.funds_circle_multiplier_set (the money circles' factors; the
+// game's are 1.2 and 0.2).
+bool  ChronicleFountainHealOff();
+bool  ChronicleFountainThirstOff(); // fountain_heal_set thirst = false: the healing tick does nothing, not even water
+bool  ChronicleBoneDoorSquare();
+// dungeons.battle_bgm_rule_set: true while the battle-BGM crossfade is skipped on non-last floors (RS-08).
+bool  ChronicleBattleBgmCrossfadeSkip();
+// Lamb's Sword thresholds (PW-13), shared with the items branch's game.constants_set lamb_wolf_threshold (the model change,
+// retail 0.2 of its durability; menu_misc.cpp MenuWeaponSpSet and dun/gameloop.cpp SwordDmgCheck1) and lamb_human_threshold
+// (the stat boost, retail 0.2). The getters are defined with the constants in engine_ops_moonmod.cpp (declared below).
+// ChronicleCircleFundsUp is the money circles' coefficient: the same storage as game.constants_set trap_money_multiplier
+// (see ChronicleFundsCircleBonus); ChronicleCircleFundsDown (the loss circle) has no constant and is stored by the adapter.
+float ChronicleCircleFundsUp();
+float ChronicleCircleFundsDown();
+// dungeons.clown_rewards_set: replaces the clown's two offers (GetPieroItem) when a mod set them.
+void  ChronicleClownRewards(int *big, int *small);
+// game.dungeon.clown / game.dungeon.left_by_escape / game.player.charge events.
+void  ChronicleClownAppeared(CDungeonMap *map);
+void  ChronicleLeftByEscape(const char *via);
+void  ChroniclePlayerChargeFlash(int level);
+void  ChroniclePlayerChargeRelease(int level); // the charge let go: released = true, orb_ids = the orbs it fired
+// ui.message_box: true while a mod's message is up (the game's own message hides meanwhile); its text; one frame drawn.
+bool  ChronicleMessageBoxUp();
+bool  ChronicleMessageBoxText(std::string &text);
+void  ChronicleMessageBoxShown(float frame_ms = 0.0f); // frame_ms: the real time this draw covers (0: 1/60 s)
+// Quit to title and save load: drops per-session mod state (queued floor edits, the message box, talk context, the weapon runtime).
+void  ChronicleSessionReset();
+void  ChronicleWeaponRuntimeReset();
+
 // The menus and the town.
 bool TakeManagerMenuOpenRequest();
 void ChronicleModVillagerTalked(int index);
+// A town resident (not a mod's own villager) is talked to, before the talk script runs: game.npc.talk is published at once,
+// so a characters.talk_override issued in its handler applies to this talk. slot is the villager slot, info_id the
+// map's villager table entry, name the villager's model stem (p01a).
+void ChronicleVillagerTalkStarted(int map_no, int slot, int info_id, const char *name);
+// The greeting (or the choice prompt) of that talk is about to be made in the window: game.npc.talk is published now,
+// so a characters.talk_override from its handler is this talk's own. Once per talk.
+void ChronicleVillagerTalkShown();
+// The text a mod set for this talk's first plain message (characters.talk_override); true once, then false.
+bool ChronicleTakeTalkOverride(std::string &text);
+// party.town_menu_rule_set: the Allies page in town confirmed on `character` (a character id 0-5). True when the town's
+// walking character switched (a mod's rule allows it here and he or she is recruited); false: the game's error beep.
+bool ChronicleTownMenuSelect(int character);
+// party.town_ally_rules_set: what a walking ally (not Toan) may do. Always true while no mod set a rule or Toan walks.
+inline constexpr int kTownAllyEventPoints = 0;
+inline constexpr int kTownAllyStairs = 1;
+inline constexpr int kTownAllyFadeEvents = 2;
+bool ChronicleTownAllyAllows(int rule);
+bool ChronicleTownAllyDoorsLimited();
+// An event program (a talk, a door, a cutscene) a walking ally may not start in this map / interior ("" outside).
+bool ChronicleTownEventBlocked(int program, const char *interior);
+// No map-part event points are made at this map's init while an ally walks.
+bool ChronicleTownAllySkipsEventInit(int map_no);
+bool ChronicleTownAllyDoorOpen(bool house_complete, bool parts_complete);
+float ChronicleTownEyeHeight(float retail);
+// A fishing spot's event starts fishing: false keeps the walker out of it (fishing rule); true publishes game.fishing.started.
+bool ChronicleFishingStarts();
+// A landed fish: the points it is worth after fishing.weights_set; and game.fish.caught (size is the raw fish size).
+int  ChronicleFishPoints(int fish_kind, int points);
+void ChronicleFishCaught(int fish_kind, float size);
+// fishing.visible_set: the fish of this water show (map_no the area, spot the fishing spot).
+bool ChronicleFishVisible(int map_no, int spot);
+// world.clock_areas_set: the area keeps its clock running (its map script's TIME_STOP is skipped).
+bool ChronicleClockRunsInArea(int map_no);
+// world.clock_areas_set fixed_lighting: lighting and sky use this time, not the clock, in the added areas (RS-78).
+float ChronicleClockLightTime(float now_time);
+// world.clock_areas_set full_bgm: the town music plays at full volume all day there (RS-78).
+bool ChronicleClockFullBgm(int map_no);
+// world.town_bgm_silent_end_set: the hour the town music's silent window ends (retail 11.0; Enhanced 9.0).
+float ChronicleTownBgmSilentEnd(float retail); // same storage as ChronicleTownBgmStartHour (game.constants_set town_bgm_start_hour)
+// fishing.bite_distance_set: how close a fish must be to eat the bait (retail 1.0; Enhanced 2.0).
+float ChronicleFishBiteDistance(float retail); // same storage as ChronicleFishBiteRadius (game.constants_set fishing_bite_radius)
 int  ChronicleTownMotionRemap(CCharacter *character, int motion_no);
 void DrawChronicleDungeonBadges();
 
@@ -284,9 +363,40 @@ void  QueueChronicleMonsterHit(CMonstorUnit *unit, int slot, int attacker, int w
 void  ChronicleMonsterDefeated(CMonstorUnit *unit, int slot, bool scripted);
 bool  ChronicleTryEnemyVarietySurvival(CMonstorUnit *unit, int slot, int &damage);
 
+// Engine ops of the Enhanced port (plan/ENGINE_OPS.md). Each takes the retail value or answers "unchanged" when no mod set it.
+float  ChronicleRenderFovScale();                          // render.fov_scale_set: x scale of the view matrix (1 = retail)
+bool   ChronicleSeMuted(int se_no);                        // audio.se_mute_set: SndSePlay drops this sound effect
+bool   ChronicleBattleBgmOff();                            // audio.se_mute_set group battle_bgm
+int    ChronicleMaxHpCap(int retail);                      // player.caps_set max_hp_cap (a Fruit of Eden's limit)
+float  ChronicleGourdThirstLimit(float retail);            // player.caps_set thirst_cap (a Gourd works while max water <= this)
+int    ChronicleDefenseCap(int retail);                    // player.caps_set defense_cap
+double ChronicleLambTransformThreshold(double retail);     // game.constants_set lamb_wolf_threshold
+float  ChronicleLambStatsThreshold(float retail);          // game.constants_set lamb_human_threshold
+float  ChronicleFundsCircleBonus(float retail);            // game.constants_set funds_circle_multiplier (as a bonus: multiplier - 1)
+float  ChronicleTownBgmStartHour(float retail);            // game.constants_set town_bgm_start_hour
+float  ChronicleFishBiteRadius(float retail);              // game.constants_set fishing_bite_radius
+float  ChronicleXiaoFpHeight(float retail);                // game.constants_set xiao_fp_height
+// One storage for the shared constants: the typed ops (dungeons.funds_circle_multiplier_set, world.town_bgm_silent_end_set,
+// fishing.bite_distance_set, party.town_ally_rules_set xiao_fp_height) write the same per-mod entry that game.constants_set
+// does. The mod that loads last (ModLoadRank) wins a name several mods set; a typed op's value is marked typed, so a nullopt
+// value (and an unload of the typed op) removes only what a typed op wrote, never a value the mod gave game.constants_set.
+// name: one of the game.constants_set keys; values are validated by the caller's op.
+void   ChronicleConstantWrite(std::string_view owner, std::string_view name, std::optional<double> value);
+std::string ChronicleConstantLaterHolder(std::string_view owner, std::string_view name); // a later-loading mod that holds the constant, or empty
+int    ChronicleModLoadRank(std::string_view owner); // the mod's place in the load order (later = higher); unlisted mods rank after listed ones
+int    ChronicleWeaponRuntimeAttack(int chara, int slot, int item_no, int computed); // player.weapon_runtime_set
+void   MoonModNoteNativeItemUse(int item_no, int chara);   // the item menu used an item: game.item_used native = true
+
 } // namespace moonmod
 
 namespace dc::game {
+
+/**
+ * The native save was written (written = true, SaveToMc) or a save was loaded (LoadFromMc): queues
+ * game.save.written / game.save.loaded with {slot_id (file_no + 1), slot_generation}; a negative file_no
+ * (the autosave) reports both as null. Called by memorycardaccess.cpp after the file work succeeded.
+ */
+void MoonModNoteSave(bool written, int file_no);
 
 /**
  * buildEventData's chest count with a mod's bonus applied (dungeonmap_moonmod.cpp).

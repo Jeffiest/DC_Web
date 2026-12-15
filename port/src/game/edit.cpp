@@ -1,3 +1,4 @@
+#include "moonmod/game_hooks.hpp"
 #include "common.h"
 
 #include <libgraph.h>
@@ -1170,8 +1171,9 @@ void EdSetBgmVol(float time) {
     float level = 1.0f;
 
     // The town music plays at night and is silent through the day, fading out
-    // over the hour before four.
-    if (EdCheckTime(time, 4.0f, 11.0f) != 0) {
+    // over the hour before four. MoonFactory: game.constants_set town_bgm_start_hour / world.town_bgm_silent_end_set move the 11 (one storage); world.clock_areas_set
+    // full_bgm keeps it playing at the default volume in the clock areas it adds.
+    if (!moonmod::ChronicleClockFullBgm(MapNo) && EdCheckTime(time, 4.0f, moonmod::ChronicleTownBgmStartHour(11.0f)) != 0) {
         level = 0.0f;
     }
 

@@ -420,11 +420,13 @@ void ToanKey_Play() {
         if (BtActStatus.charge_time >= 1.5f && BtActStatus.charge_level == 0) {
             BtActStatus.charge_level = 1;
             setUnitAmbientAnime(15.0f, 1.0f, 0.0f, 122.0f, 208.0f);
+            moonmod::ChroniclePlayerChargeFlash(1); // MoonFactory: game.player.charge
         }
 
         if (UserStatus->skill_owned[0] != 0 && BtActStatus.charge_time >= 2.5f && BtActStatus.charge_level == 1) {
             BtActStatus.charge_level = 2;
             setUnitAmbientAnime(15.0f, 1.0f, 0.0f, 122.0f, 208.0f);
+            moonmod::ChroniclePlayerChargeFlash(2); // MoonFactory: game.player.charge
         }
 
         // MoonMod player.moves_set: a charge let go at a mod move's charge plays that move instead.
@@ -1073,6 +1075,7 @@ void GoroKey_Play() {
         if (BtActStatus.action_step >= 45) {
             if (BtActStatus.action_step == 45) {
                 setUnitAmbientAnime(15.0f, 1.0f, 0.0f, 122.0f, 208.0f);
+                moonmod::ChroniclePlayerChargeFlash(1); // MoonFactory: game.player.charge
             }
 
             BtActStatus.action_step = 46;

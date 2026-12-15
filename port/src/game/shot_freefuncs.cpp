@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -252,6 +253,7 @@ void WaterSplash_Init() {
 }
 
 bool ShrineWaterDry() {
+    if (moonmod::ChronicleFountainHealOff()) return true; // MoonFactory: dungeons.fountain_heal_set
     if (!(DngZoneShrineHeal == 0 && NowDngMap == &MainDungeonMap && DngZoneFloorIs(NowDngMap->map_seed))) return false;
     if (DngZoneFloorHealMask == 0) return true;
     float at[4];
@@ -264,6 +266,7 @@ bool ShrineWaterDry() {
 
 void HealingWater() {
     if (CheckHealZone() || CheckHealingWater()) {
+        if (moonmod::ChronicleFountainThirstOff()) return; // MoonFactory: fountain_heal_set thirst = false: no HP, no water (PNACH RS-76)
         // MoonMod (set_zones shrine_heal = false): a shrine's water quenches thirst; the mod's rest heals.
         const bool dry = ShrineWaterDry();
         if (healingSpeed <= 0) {
@@ -406,7 +409,7 @@ float SetBattleStyle(int map_no, int preserve_bgm) {
     }
 
     if (map_no != 5) {
-        if (!IsLastFloor(map_no, UserStatus->cur_floor)) {
+        if (!IsLastFloor(map_no, UserStatus->cur_floor) && !moonmod::ChronicleBattleBgmCrossfadeSkip()) { // MoonFactory: dungeons.battle_bgm_rule_set or audio.se_mute_set battle_bgm: one switch, Enhanced's PNACH 0x1AFFCC (RS-08)
             BtBattleMusic_Excg(nearest, &bgm_volume, &ambient_volume);
 
             if (ambient_volume > 0.0f) {
@@ -1060,6 +1063,38 @@ void DrawModNotice(bool native_busy) {
     } else if (image != nullptr) {
         set2DSprite(Vif1Packet, image, CRect_i_(icon_x + 4, icon_mid - 15, 30, 30), CRect_i_(0, 0, 32, 32));
     }
+}
+
+void DrawModMessageBox(bool blocked) {
+    // The real time since the last call, so the box lasts its ms at any frame rate (a gap while nothing is up counts as one frame).
+    static auto last_call = std::chrono::steady_clock::now();
+    const auto  now = std::chrono::steady_clock::now();
+    const float draw_ms = std::chrono::duration<float, std::milli>(now - last_call).count();
+    last_call = now;
+    std::string text;
+    if (!moonmod::ChronicleMessageBoxText(text) || blocked) return;
+    moonmod::ChronicleMessageBoxShown(draw_ms < 1.0f || draw_ms > 250.0f ? 0.0f : draw_ms);
+    static dc::text::GameText box;
+    static std::string        shown;
+    static bool               configured = false;
+    if (!configured) {
+        configured = true;
+        box.KeepGameRandom(true);
+        game::ClsMes &mes = box.Mes();
+        mes.page_arrow = false;
+        mes.stay_frame = true;
+        mes.char_height = 22;
+        mes.style = MES_EDGE_NONE;
+    }
+    if (text != shown) {
+        shown = text;
+        box.Set(text);
+    }
+    game::ClsMes &mes = box.Mes();
+    mes.text_x = 0x136;
+    mes.text_y = 0x154;
+    mes.auto_pos = MES_POS_BOTTOM_RIGHT;
+    mes.DrawMesWin();
 }
 
 void BtStatusErrDraw(int y) {

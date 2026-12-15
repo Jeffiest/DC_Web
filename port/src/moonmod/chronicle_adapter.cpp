@@ -23,6 +23,7 @@
 #include "moonmod/net_session.hpp"
 #include "moonmod/coop_save.hpp"
 #include "moonmod/audio_api.hpp"
+#include "moonmod/engine_ops.hpp"
 #include "moonmod/combat_formula.hpp"
 #include "moonmod/native_resource_overrides.hpp"
 #include "moonmod/runtime.hpp"
@@ -34,6 +35,7 @@
 #include <charconv>
 #include <cctype>
 #include <cmath>
+#include <tuple>
 #include <sstream>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +45,8 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <set>
+#include "dialog/framework.hpp"
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -72,6 +76,7 @@
 #include "gamemode.hpp"
 #include "app/gameloop.hpp"
 #include "editloop.hpp"
+#include "npcharacter.hpp"
 #include "editmapscript.hpp"
 #include "editground.hpp"
 #include "editarea.hpp"
@@ -90,6 +95,8 @@
 #include "camerafollow.hpp"
 #include "collisiondata.hpp"
 #include "gamepad.hpp"
+#include "hitvalue.hpp"
+#include "dngmessageman.hpp"
 #include "motionmodel.hpp"
 #include "weaponeffect.hpp"
 #include "platform/input.hpp"
@@ -108,6 +115,8 @@ using namespace dc::game;
 using namespace dc::app;
 using namespace dc::localize;
 using namespace dc::save;
+
+namespace dialog = dc::dialog;
 
 namespace moonmod {
 
@@ -565,6 +574,8 @@ struct ModNpc {
     float facing_degrees = 0.0f;
     int talk_event = 0;
     int index = -1;
+    bool native = false;   // the town's own resident `model` is this villager
+    bool stand_in = false; // native: stands at position while the resident is away
 };
 
 std::map<std::string, ModNpc, std::less<>> g_mod_npcs;
@@ -714,6 +725,73 @@ struct ChronicleShopAddition {
 std::map<int, std::vector<ChronicleShopAddition>> g_shop_additions;
 std::map<int, ITEM_MONEY_ENTRY> g_original_shop_prices;
 std::map<int, std::string> g_shop_price_owners;
+
+// One-owner claims (native shop lists, item prices, weapon definitions): the mod later in load order wins. Each claimed
+// thing keeps one layer per mod that set it, ordered by load order; the last layer is live. Releasing a layer puts the
+// next one back, or retail when none is left.
+template <typename V>
+struct ClaimLayer {
+    std::string owner;
+    V           value;
+};
+std::vector<std::string> g_test_load_order;
+bool                     g_test_load_order_set = false;
+std::map<std::string, int, std::less<>> g_unlisted_rank;
+int                      g_next_unlisted_rank = 0;
+
+int ModLoadRank(std::string_view owner) {
+    const std::vector<std::string> order = g_test_load_order_set ? g_test_load_order : SharedRuntime().LoadedModOrder();
+    if (const auto found = std::ranges::find(order, owner); found != order.end()) return static_cast<int>(found - order.begin());
+    // Not in the load order (a test, or a mod that is not running): after every listed mod, in the order first seen.
+    auto [position, inserted] = g_unlisted_rank.try_emplace(std::string(owner), g_next_unlisted_rank);
+    if (inserted) ++g_next_unlisted_rank;
+    return 1000000 + position->second;
+}
+
+// Takes `owner`'s layer for `key`, or refuses when a mod later in load order holds it (`holder` then names it).
+// A later mod's take-over logs one info line naming both mods. A new layer starts as `initial`.
+template <typename V>
+ClaimLayer<V> *ClaimLayerFor(std::map<int, std::vector<ClaimLayer<V>>> &layers, int key, std::string_view owner,
+                             const V &initial, std::string_view what, std::string &holder) {
+    std::vector<ClaimLayer<V>> &stack = layers[key];
+    if (!stack.empty() && stack.back().owner != owner && ModLoadRank(stack.back().owner) > ModLoadRank(owner)) {
+        holder = stack.back().owner;
+        return nullptr;
+    }
+    auto mine = std::ranges::find(stack, owner, &ClaimLayer<V>::owner);
+    if (mine == stack.end()) {
+        if (!stack.empty()) {
+            std::fprintf(stderr, "MoonMod: mod '%.*s' takes over %.*s from earlier mod '%s' (the later mod in load order wins)\n",
+                         static_cast<int>(owner.size()), owner.data(), static_cast<int>(what.size()), what.data(),
+                         stack.back().owner.c_str());
+        }
+        stack.push_back({std::string(owner), initial});
+        return &stack.back();
+    }
+    if (mine != stack.end() - 1) std::rotate(mine, mine + 1, stack.end()); // keep the load-order sort
+    return &stack.back();
+}
+
+// Drops `owner`'s layer for every key; returns the keys whose live value must change with the new top (or retail).
+template <typename V>
+std::vector<int> ReleaseLayers(std::map<int, std::vector<ClaimLayer<V>>> &layers, std::string_view owner,
+                               std::vector<std::pair<int, const V *>> &now_live) {
+    std::vector<int> changed;
+    for (auto it = layers.begin(); it != layers.end();) {
+        auto &stack = it->second;
+        const bool was_top = !stack.empty() && stack.back().owner == owner;
+        std::erase_if(stack, [owner](const ClaimLayer<V> &layer) { return layer.owner == owner; });
+        if (was_top) {
+            changed.push_back(it->first);
+            if (!stack.empty()) now_live.push_back({it->first, &stack.back().value});
+        }
+        it = stack.empty() ? layers.erase(it) : std::next(it);
+    }
+    return changed;
+}
+std::map<int, std::vector<ClaimLayer<std::array<s16, 20>>>> g_shop_list_layers;
+std::map<int, std::vector<ClaimLayer<ITEM_MONEY_ENTRY>>>    g_shop_price_layers;
+std::map<int, std::vector<ClaimLayer<WEAPON_DATA>>>         g_weapon_definition_layers;
 std::map<int, ChronicleMonsterDropBackup> g_original_monster_drops;
 std::map<std::string, ModCharacter, std::less<>> g_mod_characters;
 std::map<std::string, ModModel, std::less<>> g_mod_models;
@@ -893,7 +971,10 @@ Json CharacterDefinitionJson(const CDngStatusData &status, int character_id, int
             {"in_party", character_id < party_size || CharaJoined(character_id)},
             {"active", status.cur_chara == character_id},
             {"hp", status.hp[character_id]},
-            {"max_hp", status.max_hp[character_id]}};
+            {"max_hp", status.max_hp[character_id]},
+            {"water", status.water_now[character_id]},
+            {"max_water", status.water_max[character_id]},
+            {"defense", status.defense[character_id]}};
     // MoonMod: a registered character also says his name and whom he fights as.
     if (const PlayableChara *extra = ExtraChara(character_id)) {
         out["name"] = extra->name;
@@ -1252,30 +1333,54 @@ ApiCallResult GetCharacter(const Json &args) {
     return {ApiCallStatus::Ok, CharacterDefinitionJson(*status, character_id, party_size), {}};
 }
 
+// The game's folder for a map's characters: gedit/e0N for the towns (0-8), gedit/sNN for the field maps (MapNo - 10).
+std::string NpcModelPath(int map_no, const std::string &model) {
+    char folder[16];
+    if (map_no > 10) std::snprintf(folder, sizeof folder, "s%02d", map_no - 10);
+    else std::snprintf(folder, sizeof folder, "e%02d", map_no + 1);
+    return std::string("gedit/") + folder + "/chara/" + model + ".chr";
+}
+
 Json ModNpcJson(const ModNpc &npc) {
-    const int slot = ChronicleModVillagerSlot(npc.index);
-    return {{"id", npc.id}, {"kind", "npc"}, {"name", npc.name}, {"owner", npc.owner}, {"town_id", npc.town_id},
-            {"model", npc.model}, {"game_path", "gedit/e0" + std::to_string(npc.town_id + 1) + "/chara/" + npc.model + ".chr"},
-            {"position", {{"x", npc.position[0]}, {"y", npc.position[1]}, {"z", npc.position[2]}}},
-            {"facing", npc.facing_degrees}, {"talk_event", npc.talk_event == 0 ? Json(nullptr) : Json(npc.talk_event)},
-            {"in_town", slot >= 0}, {"villager_slot", slot < 0 ? Json(nullptr) : Json(slot)}, {"status", "registered"}};
+    const int own_slot = ChronicleModVillagerSlot(npc.index);
+    const int native_slot = npc.native ? ChronicleModVillagerNativeSlot(npc.index) : -1;
+    const int slot = native_slot >= 0 ? native_slot : own_slot;
+    Json json = {{"id", npc.id}, {"kind", "npc"}, {"name", npc.name}, {"owner", npc.owner}, {"town_id", npc.town_id},
+                 {"model", npc.model}, {"game_path", NpcModelPath(npc.town_id, npc.model)},
+                 {"position", {{"x", npc.position[0]}, {"y", npc.position[1]}, {"z", npc.position[2]}}},
+                 {"facing", npc.facing_degrees}, {"talk_event", npc.talk_event == 0 ? Json(nullptr) : Json(npc.talk_event)},
+                 {"in_town", slot >= 0}, {"villager_slot", slot < 0 ? Json(nullptr) : Json(slot)}, {"status", "registered"}};
+    if (npc.native) {
+        json["native"] = true;
+        json["stand_in"] = npc.stand_in;
+        json["resident_in_town"] = native_slot >= 0;
+    }
+    return json;
 }
 
 ApiCallResult RegisterNpc(std::string_view mod_id, const Json &definition) {
     for (auto field = definition.begin(); field != definition.end(); ++field) {
         if (field.key() != "id" && field.key() != "kind" && field.key() != "name" && field.key() != "town_id" &&
             field.key() != "model" && field.key() != "position" && field.key() != "facing" &&
-            field.key() != "talk_event") {
-            return Invalid("npc definitions accept only id, kind, name, town_id, model, position, facing, and talk_event");
+            field.key() != "talk_event" && field.key() != "native") {
+            return Invalid("npc definitions accept only id, kind, name, town_id, model, position, facing, talk_event, and native");
         }
+    }
+    bool native = false;
+    if (const auto native_it = definition.find("native"); native_it != definition.end()) {
+        if (!native_it->is_boolean()) return Invalid("native must be a boolean");
+        native = native_it->get<bool>();
     }
     const auto id_it = definition.find("id");
     const auto name_it = definition.find("name");
     const auto model_it = definition.find("model");
     const auto position_it = definition.find("position");
     if (id_it == definition.end() || !id_it->is_string() || name_it == definition.end() || !name_it->is_string() ||
-        model_it == definition.end() || !model_it->is_string() || position_it == definition.end()) {
-        return Invalid("npc definition requires string id, name and model fields and a position");
+        model_it == definition.end() || !model_it->is_string() || (position_it == definition.end() && !native)) {
+        return Invalid("npc definition requires string id, name and model fields and a position (optional when native)");
+    }
+    if (native && definition.contains("talk_event")) {
+        return Invalid("a native npc is the town's own resident: talk reaches the mod, so it takes no talk_event");
     }
     std::string qualified_id;
     if (!QualifyModContentId(mod_id, id_it->get_ref<const std::string &>(), qualified_id, "npc")) {
@@ -1285,22 +1390,27 @@ ApiCallResult RegisterNpc(std::string_view mod_id, const Json &definition) {
     if (name.empty() || name.size() > 63 || name.find('\0') != std::string::npos) {
         return Invalid("npc name must contain 1-63 bytes");
     }
+    // A mod's own villager stands in a Georama town (0-4); a native resident's town_id is any map number (0-99): the
+    // towns, Brownboo (14), Yellow Drops (23), Dark Heaven Castle (38), the Sun and Moon area (42).
     int town_id = -1;
-    if (!ReadBoundedInt(definition, "town_id", 0, TOWN_COUNT - 1, town_id)) {
-        return Invalid("town_id must be a Georama town from 0 through 4");
+    if (!ReadBoundedInt(definition, "town_id", 0, native ? 99 : TOWN_COUNT - 1, town_id)) {
+        return Invalid(native ? "town_id must be a map number from 0 through 99" : "town_id must be a Georama town from 0 through 4");
     }
     const std::string &model = model_it->get_ref<const std::string &>();
     if (model.empty() || model.size() > 31 ||
         !std::ranges::all_of(model, [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; })) {
         return Invalid("model must be a villager model stem of 1-31 lowercase letters, digits or '_'");
     }
-    const std::string game_path = "gedit/e0" + std::to_string(town_id + 1) + "/chara/" + model + ".chr";
+    const std::string game_path = NpcModelPath(town_id, model);
     if (!NativeMonsterAssetReady(mod_id, game_path) && !dc::data::DataFileExists(game_path)) {
         return Failed("model must be a villager model in that town (" + game_path +
                       ") or this mod's own 1 byte through 2 MiB resources.override for it");
     }
     std::array<float, 4> position{};
-    if (!ReadVector3(*position_it, position, 100000.0f)) return Invalid("position must be {x, y, z} within 100000");
+    if (position_it != definition.end() && !ReadVector3(*position_it, position, 100000.0f)) {
+        return Invalid("position must be {x, y, z} within 100000");
+    }
+    const bool stand_in = native && position_it != definition.end();
     double facing = 0.0;
     if (const auto facing_it = definition.find("facing"); facing_it != definition.end()) {
         if (!facing_it->is_number() || !std::isfinite(facing_it->get<double>())) return Invalid("facing must be degrees");
@@ -1319,12 +1429,14 @@ ApiCallResult RegisterNpc(std::string_view mod_id, const Json &definition) {
             index = candidate;
         }
     }
-    if (index < 0) return Failed("Chronicle supports up to 4 mod villagers (the free villager slots)");
+    if (index < 0) return Failed("Chronicle supports up to 16 mod villagers across the towns");
     const float facing_radians = static_cast<float>(facing * 3.14159265358979323846 / 180.0);
     if (!SetChronicleModVillager(index, town_id, model.c_str(), position.data(), facing_radians, talk_event)) {
         return Failed("the native villager table rejected this npc");
     }
-    ModNpc npc{qualified_id, std::string(mod_id), name, town_id, model, position, static_cast<float>(facing), talk_event, index};
+    SetChronicleModVillagerNative(index, native, stand_in);
+    ModNpc npc{qualified_id, std::string(mod_id), name, town_id, model, position, static_cast<float>(facing), talk_event, index,
+               native, stand_in};
     auto [entry, inserted] = g_mod_npcs.emplace(qualified_id, std::move(npc));
     (void)inserted;
     return {ApiCallStatus::Ok, ModNpcJson(entry->second), {}};
@@ -1333,6 +1445,9 @@ ApiCallResult RegisterNpc(std::string_view mod_id, const Json &definition) {
 void UnloadModNpcs(std::string_view mod_id) {
     for (auto it = g_mod_npcs.begin(); it != g_mod_npcs.end();) {
         if (mod_id.empty() || it->second.owner == mod_id) {
+            if (const int slot = ChronicleModVillagerNativeSlot(it->second.index); slot >= 0) {
+                ChronicleRequestVillagerChat(-1);
+            }
             SetChronicleModVillager(it->second.index, 0, "", nullptr, 0.0f, 0);
             it = g_mod_npcs.erase(it);
         } else {
@@ -1340,6 +1455,555 @@ void UnloadModNpcs(std::string_view mod_id) {
         }
     }
 }
+// characters.villager_chat({id}): the hooked town resident's own chat, the next town frame that can run it (after a
+// mod's panel for them closes, say). Only for this mod's native npc while the resident is in town.
+ApiCallResult VillagerChat(std::string_view mod_id, const Json &args) {
+    const Json &definition = args.is_array() && args.size() == 1 ? args[0] : args;
+    if (!definition.is_object() || definition.size() != 1 || !definition.contains("id") || !definition["id"].is_string()) {
+        return Invalid("characters.villager_chat expects {id}");
+    }
+    std::string qualified_id;
+    if (!QualifyModContentId(mod_id, definition["id"].get_ref<const std::string &>(), qualified_id, "npc")) {
+        return Invalid("id must be one of this mod's npcs");
+    }
+    const auto npc = g_mod_npcs.find(qualified_id);
+    if (npc == g_mod_npcs.end() || npc->second.owner != mod_id) return Invalid("id must be one of this mod's npcs");
+    if (!npc->second.native) return Invalid("only a native npc (the town's own resident) has a chat of their own");
+    const int slot = ChronicleModVillagerNativeSlot(npc->second.index);
+    if (slot < 0) return Failed("that resident is not in the town now");
+    ChronicleRequestVillagerChat(slot);
+    return {ApiCallStatus::Ok, {{"id", qualified_id}, {"villager_slot", slot}}, {}};
+}
+
+// ---- Town ops (E17-E21): talk text and options, the Allies menu, ally rules, the town clock, fishing. All of it is
+// mod-owned state: nothing here changes the game until a mod sets it, and a mod's unload (UnloadTownOps) takes it back.
+
+// The id a mod names a town resident by: the 16-bit id of the model stem (p01a: "01" as a little-endian short) in the
+// towns and the Sun and Moon area, and the villager table entry in Brownboo (14) and Yellow Drops (23).
+int TownNpcKey(int area, const char *name, int info_id) {
+    if (area == 14 || area == 23) return info_id;
+    if (name == nullptr || name[0] == '\0' || name[1] == '\0' || name[2] == '\0') return -1;
+    return static_cast<unsigned char>(name[1]) | (static_cast<unsigned char>(name[2]) << 8);
+}
+
+Json TownTalkerJson() {
+    if (g_town_loaded_character > CHARA_TOAN && g_town_loaded_character < static_cast<int>(kCharacterIds.size())) {
+        return kCharacterIds[g_town_loaded_character];
+    }
+    return nullptr; // Toan
+}
+
+bool AllyWalking();
+bool InTownScene() { return mode == GAME_MODE_EDIT && MapNo >= 0 && MapNo < DUNGEON_MAP_BASE; }
+
+struct TalkOverride {
+    std::string owner;
+    std::string text;
+    bool once = false;
+};
+std::map<std::pair<int, std::string>, TalkOverride> g_talk_overrides; // (area, npc id or model stem as text)
+std::string g_pending_talk_override;
+bool g_pending_talk_override_set = false;
+// The talk whose game.npc.talk / game.npc.option handler is running: its characters.talk_override is the talk's own.
+struct TalkNow {
+    bool active = false;
+    int area = -1;
+    int npc = -1;
+    std::string name;
+};
+TalkNow g_talk_now;
+// The talk begun last (ChronicleVillagerTalkStarted), until its greeting is shown (ChronicleVillagerTalkShown).
+struct TalkContext {
+    bool valid = false;
+    bool publish = true; // false: a hooked resident, whose game.npc.talk was the hook's
+    int area = -1;
+    int npc = -1;
+    int info_id = -1;
+    std::string name;
+};
+TalkContext g_talk_context;
+
+struct TalkOption {
+    std::string owner;
+    int area = 0;
+    std::string label;
+    std::vector<int> npcs;           // only these residents (npc ids as game.npc.talk gives them); empty: all
+    std::vector<int> except_npcs;    // never these
+    std::vector<int> prompts;        // only talks whose menu (EdEventInfo.talk_select_prompt) is one of these; empty: all
+    std::vector<int> except_prompts; // never these (-1: a plain greeting; 1-4: the shop and storage menus)
+    bool only_while_toan = false;    // not while an ally walks
+    std::vector<std::string> menus;        // only these menu kinds: outside, interior, plain, shop, storage; empty: all
+    std::vector<std::string> except_menus; // never these
+};
+std::vector<TalkOption> g_talk_options;
+bool g_talk_option_provider_registered = false;
+
+struct TownMenuRule {
+    std::string owner;
+    bool allow = false;
+    std::vector<int> block_areas;       // MapNo (world.get().map_no) values where the Allies page does not switch
+    bool reset_on_map_change = false;   // the walking character goes back to Toan whenever a map loads
+};
+TownMenuRule g_town_menu_rule;
+
+enum class DoorRule { Open, Complete, CompleteOrParts, Blocked };
+struct TownAllyRules {
+    std::string owner;
+    bool set = false;
+    bool stairs = true;
+    bool event_points = true;
+    bool fishing = true;
+    DoorRule house_doors = DoorRule::Open;
+    float xiao_fp_height = 0.0f; // 0: the game's
+    bool fade_events = true;     // the walk's queued events (a finished house's event, a script's fade-out event)
+    std::vector<int> skip_event_init_maps; // MapNo values whose map-part event points are not made while an ally walks
+    struct EventBlock {
+        int map = -1;
+        std::string interior; // empty: anywhere in the map, inside or out
+        bool outside_only = false;
+        int program = -1;     // -1: every event program
+        int flag = -1;        // story flag the block depends on, -1 none
+        bool flag_value = true;
+    };
+    std::vector<EventBlock> event_blocks;
+};
+TownAllyRules g_town_ally_rules;
+
+struct ClockAreas {
+    std::set<int> areas;
+    bool fixed_lighting = false;
+    bool full_bgm = false;
+    float light_time = 0.0f;
+};
+std::map<std::string, ClockAreas, std::less<>> g_clock_areas; // owner -> areas
+int g_clock_stopped_map = -1; // the map whose TIME_STOP a clock area cleared: it is put back when no area covers it
+// The standing town map follows the areas: a covered map's clock runs, one that was released stops again.
+void RefreshClockAreaTimeStop() {
+    if (!(mode == GAME_MODE_EDIT && MapNo >= 0 && MapNo < DUNGEON_MAP_BASE) || EditMapInfo == nullptr) { g_clock_stopped_map = -1; return; }
+    const bool covered = std::ranges::any_of(g_clock_areas, [](const auto &e) { return e.second.areas.contains(MapNo); });
+    if (covered && EditMapInfo->time_stop != 0) {
+        EditMapInfo->time_stop = 0;
+        g_clock_stopped_map = MapNo;
+    } else if (!covered && g_clock_stopped_map == MapNo) {
+        EditMapInfo->time_stop = true;
+        g_clock_stopped_map = -1;
+    }
+}
+
+struct FishWeights {
+    std::string owner;
+    double multiplier = 1.0;
+    std::set<int> except;
+};
+FishWeights g_fish_weights;
+std::map<std::string, std::set<int>, std::less<>> g_fish_visible_areas; // owner -> areas
+
+bool ReadIntArray(const Json &value, int minimum, int maximum, std::vector<int> &out) {
+    if (!value.is_array() || value.size() > 64) return false;
+    for (const Json &item : value) {
+        if (!item.is_number_integer()) return false;
+        const int number = item.get<int>();
+        if (number < minimum || number > maximum) return false;
+        out.push_back(number);
+    }
+    return true;
+}
+
+bool OnlyFields(const Json &object, std::initializer_list<const char *> allowed) {
+    for (auto field = object.begin(); field != object.end(); ++field) {
+        if (std::ranges::none_of(allowed, [&](const char *name) { return field.key() == name; })) return false;
+    }
+    return true;
+}
+
+// characters.talk_override({area, npc, text, once?}): the words a town resident says at the next talk (and after, until
+// replaced or cleared, unless once). npc is the id game.npc.talk gives, or the model stem; empty text clears. Issued from
+// the game.npc.talk handler it applies to the talk in progress.
+ApiCallResult TalkOverrideSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
+        !OnlyFields(args[0], {"area", "npc", "text", "once"})) {
+        return Invalid("characters.talk_override expects {area, npc, text, once?}");
+    }
+    const Json &request = args[0];
+    int area = -1;
+    if (!ReadBoundedInt(request, "area", 0, 99, area)) return Invalid("area must be a map number from 0 through 99");
+    const auto npc = request.find("npc");
+    if (npc == request.end() || !(npc->is_number_integer() || (npc->is_string() && !npc->get_ref<const std::string &>().empty() &&
+                                                                npc->get_ref<const std::string &>().size() <= 31))) {
+        return Invalid("npc must be the resident's id (a whole number) or their model stem");
+    }
+    const auto text = request.find("text");
+    if (text == request.end() || !text->is_string() || text->get_ref<const std::string &>().size() > 2048) {
+        return Invalid("text must be a string of at most 2048 bytes (an empty one clears)");
+    }
+    bool once = false;
+    if (const auto once_it = request.find("once"); once_it != request.end()) {
+        if (!once_it->is_boolean()) return Invalid("once must be a boolean");
+        once = once_it->get<bool>();
+    }
+    const std::string key = npc->is_string() ? npc->get<std::string>() : std::to_string(npc->get<long long>());
+    const std::pair<int, std::string> slot{area, key};
+    const auto existing = g_talk_overrides.find(slot);
+    if (existing != g_talk_overrides.end() && existing->second.owner != mod_id) {
+        return Failed("another mod (" + existing->second.owner + ") already sets that resident's words");
+    }
+    const std::string &words = text->get_ref<const std::string &>();
+    if (words.empty()) {
+        g_talk_overrides.erase(slot);
+        g_pending_talk_override_set = false;
+        return {ApiCallStatus::Ok, {{"area", area}, {"npc", *npc}, {"cleared", true}}, {}};
+    }
+    g_talk_overrides[slot] = TalkOverride{std::string(mod_id), words, once};
+    // A talk in progress (the handler of game.npc.talk asking) takes it at once.
+    if (g_talk_now.active && g_talk_now.area == area &&
+        (key == std::to_string(g_talk_now.npc) || key == g_talk_now.name)) {
+        g_pending_talk_override = words;
+        g_pending_talk_override_set = true;
+        if (once) g_talk_overrides.erase(slot);
+    }
+    return {ApiCallStatus::Ok, {{"area", area}, {"npc", *npc}, {"cleared", false}}, {}};
+}
+
+// characters.talk_option_add({area, label}): a choice on the menu of every resident of the area; choosing it publishes
+// game.npc.option {area, npc, option = label}, and what a characters.talk_override from its handler says is shown.
+void RegisterTalkOptionProvider();
+
+ApiCallResult TalkOptionAdd(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
+        !OnlyFields(args[0], {"area", "label", "npcs", "except_npcs", "prompts", "except_prompts", "only_while_toan", "menus", "except_menus"})) {
+        return Invalid("characters.talk_option_add expects {area, label, npcs?, except_npcs?, prompts?, except_prompts?, only_while_toan?}");
+    }
+    const Json &request = args[0];
+    int area = -1;
+    if (!ReadBoundedInt(request, "area", 0, 99, area)) return Invalid("area must be a map number from 0 through 99");
+    const auto label = request.find("label");
+    if (label == request.end() || !label->is_string() || label->get_ref<const std::string &>().empty() ||
+        label->get_ref<const std::string &>().size() > 60) {
+        return Invalid("label must be a string of 1-60 bytes");
+    }
+    const std::string &text = label->get_ref<const std::string &>();
+    TalkOption added{std::string(mod_id), area, text, {}, {}, {}, {}, false};
+    for (auto [key, list, low, high] : {std::tuple{"npcs", &added.npcs, 0, 65535}, std::tuple{"except_npcs", &added.except_npcs, 0, 65535},
+                                        std::tuple{"prompts", &added.prompts, -1, 8}, std::tuple{"except_prompts", &added.except_prompts, -1, 8}}) {
+        if (request.contains(key) && !ReadIntArray(request[key], low, high, *list)) {
+            return Invalid(std::string(key) + " must be a list of up to 64 whole numbers");
+        }
+    }
+    for (auto [key, list] : {std::pair{"menus", &added.menus}, std::pair{"except_menus", &added.except_menus}}) {
+        if (!request.contains(key)) continue;
+        if (!request[key].is_array() || request[key].size() > 8) return Invalid(std::string(key) + " must be a list of menu kinds");
+        for (const Json &kind : request[key]) {
+            const std::string name = kind.is_string() ? kind.get<std::string>() : std::string();
+            if (name != "outside" && name != "interior" && name != "plain" && name != "shop" && name != "storage") {
+                return Invalid(std::string(key) + " names are outside, interior, plain, shop and storage");
+            }
+            list->push_back(name);
+        }
+    }
+    if (request.contains("only_while_toan")) {
+        if (!request["only_while_toan"].is_boolean()) return Invalid("only_while_toan must be a boolean");
+        added.only_while_toan = request["only_while_toan"].get<bool>();
+    }
+    // The same owner, area and label again replaces the selectors.
+    const auto same = std::ranges::find_if(g_talk_options, [&](const TalkOption &option) {
+        return option.owner == mod_id && option.area == area && option.label == text;
+    });
+    const bool known = same != g_talk_options.end();
+    if (known) *same = std::move(added);
+    else g_talk_options.push_back(std::move(added));
+    RegisterTalkOptionProvider();
+    return {ApiCallStatus::Ok, {{"area", area}, {"label", text}, {"added", !known}}, {}};
+}
+
+void RegisterTalkOptionProvider() {
+    if (g_talk_option_provider_registered) return;
+    g_talk_option_provider_registered = true;
+    dialog::RegisterOptionProvider([](const dialog::NpcContext &ctx, std::vector<dialog::ChoiceItem> &out) {
+        if (g_talk_options.empty() || ctx.npc_id < 0 || ctx.npc_id >= 16) return;
+        const int area = ctx.map_no;
+        const std::string name = EdEventInfo.villagers[ctx.npc_id].name;
+        const int npc = TownNpcKey(area, name.c_str(), ctx.npc_id);
+        for (const TalkOption &option : g_talk_options) {
+            if (option.area != area) continue;
+            const auto listed = [](const std::vector<int> &list, int value) { return std::ranges::find(list, value) != list.end(); };
+            if (!option.npcs.empty() && !listed(option.npcs, npc)) continue;
+            if (listed(option.except_npcs, npc)) continue;
+            const int prompt = EdEventInfo.talk_select_prompt;
+            if (!option.prompts.empty() && !listed(option.prompts, prompt)) continue;
+            if (listed(option.except_prompts, prompt)) continue;
+            if (option.only_while_toan && AllyWalking()) continue;
+            // The menu kinds this talk is: where it is, and what its prompt is (-1 plain greeting, 1 and 4 shops, 2 storage).
+            std::vector<std::string> kinds = {EdInteriorFlag != 0 ? "interior" : "outside",
+                                              prompt == 1 || prompt == 4 ? "shop" : prompt == 2 ? "storage" : "plain"};
+            const auto is_kind = [&](const std::string &name) { return std::ranges::find(kinds, name) != kinds.end(); };
+            if (!option.menus.empty() && std::ranges::none_of(option.menus, is_kind)) continue;
+            if (std::ranges::any_of(option.except_menus, is_kind)) continue;
+            dialog::ChoiceItem item;
+            item.id = "moonmod." + option.owner + "." + option.label;
+            item.fallback_label = option.label;
+            item.color = dialog::ChoiceColor::Cyan;
+            item.on_select = [area, npc, name, label = option.label](dialog::ISessionController &session) {
+                // The words a resident's own talk would show are put aside: only what the handler sets answers this.
+                const std::pair<int, std::string> by_id{area, std::to_string(npc)};
+                const std::pair<int, std::string> by_name{area, name};
+                std::vector<std::pair<std::pair<int, std::string>, TalkOverride>> aside;
+                for (const auto &slot : {by_id, by_name}) {
+                    if (const auto found = g_talk_overrides.find(slot); found != g_talk_overrides.end()) {
+                        aside.emplace_back(slot, found->second);
+                        g_talk_overrides.erase(found);
+                    }
+                }
+                g_pending_talk_override_set = false;
+                g_talk_now = {true, area, npc, name};
+                SharedRuntime().Publish("game.npc.option", {{"area", area}, {"npc", npc}, {"option", label}, {"name", name},
+                                                            {"talker", TownTalkerJson()}, {"frame", SharedRuntime().Frame()}});
+                g_talk_now.active = false;
+                std::string reply;
+                if (g_pending_talk_override_set) reply = g_pending_talk_override;
+                g_pending_talk_override_set = false;
+                for (const auto &[slot, value] : aside) {
+                    if (!g_talk_overrides.contains(slot) && !value.once) g_talk_overrides[slot] = value;
+                }
+                if (reply.empty()) {
+                    session.Close();
+                } else {
+                    session.PushClosingMessage(reply);
+                }
+            };
+            out.push_back(std::move(item));
+        }
+    });
+}
+
+// party.town_menu_rule_set({allow, block_areas?}): the Allies page in town switches the walking character.
+ApiCallResult TownMenuRuleSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"allow", "block_areas", "reset_on_map_change"})) {
+        return Invalid("party.town_menu_rule_set expects {allow, block_areas?, reset_on_map_change?}");
+    }
+    const Json &request = args[0];
+    if (!request.contains("allow") || !request["allow"].is_boolean()) return Invalid("allow must be a boolean");
+    TownMenuRule rule;
+    rule.owner = std::string(mod_id);
+    rule.allow = request["allow"].get<bool>();
+    if (request.contains("reset_on_map_change")) {
+        if (!request["reset_on_map_change"].is_boolean()) return Invalid("reset_on_map_change must be a boolean");
+        rule.reset_on_map_change = request["reset_on_map_change"].get<bool>();
+    }
+    if (request.contains("block_areas") && !ReadIntArray(request["block_areas"], 0, 99, rule.block_areas)) {
+        return Invalid("block_areas must be a list of up to 64 map numbers from 0 through 99");
+    }
+    if (!g_town_menu_rule.owner.empty() && g_town_menu_rule.owner != mod_id && g_town_menu_rule.allow) {
+        return Failed("another mod (" + g_town_menu_rule.owner + ") already sets the town Allies menu rule");
+    }
+    g_town_menu_rule = rule.allow ? std::move(rule) : TownMenuRule{};
+    return {ApiCallStatus::Ok, {{"allow", g_town_menu_rule.allow}, {"block_areas", g_town_menu_rule.block_areas}}, {}};
+}
+
+// party.town_ally_rules_set({stairs?, event_points?, fishing?, house_doors?, xiao_fp_height?}): rules while a character
+// other than Toan walks in town. A field left out is the game's own; {} takes the rules back.
+ApiCallResult TownAllyRulesSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
+        !OnlyFields(args[0], {"stairs", "event_points", "fishing", "house_doors", "xiao_fp_height", "fade_events", "skip_event_init_maps", "event_blocks"})) {
+        return Invalid("party.town_ally_rules_set expects {stairs?, event_points?, fishing?, house_doors?, xiao_fp_height?, fade_events?, skip_event_init_maps?, event_blocks?}");
+    }
+    const Json &request = args[0];
+    TownAllyRules rules;
+    rules.owner = std::string(mod_id);
+    if (request.contains("fade_events")) {
+        if (!request["fade_events"].is_boolean()) return Invalid("fade_events must be a boolean");
+        rules.fade_events = request["fade_events"].get<bool>();
+    }
+    if (request.contains("skip_event_init_maps") && !ReadIntArray(request["skip_event_init_maps"], 0, 99, rules.skip_event_init_maps)) {
+        return Invalid("skip_event_init_maps must be a list of up to 64 map numbers from 0 through 99");
+    }
+    if (request.contains("event_blocks")) {
+        const Json &blocks = request["event_blocks"];
+        if (!blocks.is_array() || blocks.size() > 64) return Invalid("event_blocks must be a list of up to 64 blocks");
+        for (const Json &entry : blocks) {
+            if (!entry.is_object() || !OnlyFields(entry, {"map", "interior", "outside", "program", "flag", "flag_value"})) {
+                return Invalid("an event block is {map, interior?, outside?, program?, flag?, flag_value?}");
+            }
+            TownAllyRules::EventBlock block;
+            if (!ReadBoundedInt(entry, "map", 0, 99, block.map)) return Invalid("an event block's map must be a map number from 0 through 99");
+            if (entry.contains("interior")) {
+                if (!entry["interior"].is_string() || entry["interior"].get_ref<const std::string &>().size() > 31) return Invalid("interior must be an interior map name");
+                block.interior = entry["interior"].get<std::string>();
+            }
+            if (entry.contains("outside")) {
+                if (!entry["outside"].is_boolean()) return Invalid("outside must be a boolean");
+                block.outside_only = entry["outside"].get<bool>();
+            }
+            if (entry.contains("program") && !ReadBoundedInt(entry, "program", 1, 0xFFFF, block.program)) return Invalid("program must be an event program number");
+            if (entry.contains("flag") && !ReadBoundedInt(entry, "flag", 0, 8191, block.flag)) return Invalid("flag must be a story flag id from 0 through 8191");
+            if (entry.contains("flag_value")) {
+                if (!entry["flag_value"].is_boolean()) return Invalid("flag_value must be a boolean");
+                block.flag_value = entry["flag_value"].get<bool>();
+            }
+            rules.event_blocks.push_back(std::move(block));
+        }
+    }
+    for (const char *key : {"stairs", "event_points", "fishing"}) {
+        if (request.contains(key) && !request[key].is_boolean()) return Invalid(std::string(key) + " must be a boolean");
+    }
+    rules.stairs = request.value("stairs", true);
+    rules.event_points = request.value("event_points", true);
+    rules.fishing = request.value("fishing", true);
+    if (request.contains("house_doors")) {
+        const Json &doors = request["house_doors"];
+        const std::string value = doors.is_string() ? doors.get<std::string>() : std::string();
+        if (value == "open") rules.house_doors = DoorRule::Open;
+        else if (value == "complete") rules.house_doors = DoorRule::Complete;
+        else if (value == "complete_or_parts") rules.house_doors = DoorRule::CompleteOrParts;
+        else if (value == "blocked") rules.house_doors = DoorRule::Blocked;
+        else return Invalid("house_doors must be open, complete, complete_or_parts or blocked");
+    }
+    if (request.contains("xiao_fp_height")) {
+        if (!request["xiao_fp_height"].is_number()) return Invalid("xiao_fp_height must be a number");
+        const double height = request["xiao_fp_height"].get<double>();
+        if (!std::isfinite(height) || height < 1.0 || height > 100.0) return Invalid("xiao_fp_height must be from 1 through 100");
+        rules.xiao_fp_height = static_cast<float>(height);
+    }
+    rules.set = !request.empty();
+    if (!g_town_ally_rules.owner.empty() && g_town_ally_rules.owner != mod_id && g_town_ally_rules.set) {
+        return Failed("another mod (" + g_town_ally_rules.owner + ") already sets the town ally rules");
+    }
+    // One storage for xiao_fp_height: the constant (game.constants_set); the town rules write the same entry, and
+    // only take back what a rules call itself wrote (a value from game.constants_set stays).
+    ChronicleConstantWrite(g_town_ally_rules.owner, "xiao_fp_height", std::nullopt);
+    g_town_ally_rules = rules.set ? std::move(rules) : TownAllyRules{};
+    if (g_town_ally_rules.set && g_town_ally_rules.xiao_fp_height > 0.0f) {
+        ChronicleConstantWrite(mod_id, "xiao_fp_height", g_town_ally_rules.xiao_fp_height);
+    }
+    return {ApiCallStatus::Ok, {{"set", g_town_ally_rules.set}}, {}};
+}
+
+// world.clock_areas_set({areas}): the town clock runs in these map numbers too (the map's TIME_STOP is skipped).
+ApiCallResult ClockAreasSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
+        !OnlyFields(args[0], {"areas", "fixed_lighting", "light_time", "full_bgm"}) || !args[0].contains("areas")) {
+        return Invalid("world.clock_areas_set expects {areas = {MapNo values}, fixed_lighting?, light_time?, full_bgm?}");
+    }
+    std::vector<int> areas;
+    if (!ReadIntArray(args[0]["areas"], 0, 99, areas)) return Invalid("areas must be a list of up to 64 map numbers (MapNo) from 0 through 99");
+    ClockAreas entry;
+    entry.areas = std::set<int>(areas.begin(), areas.end());
+    for (const char *key : {"fixed_lighting", "full_bgm"}) {
+        if (args[0].contains(key) && !args[0][key].is_boolean()) return Invalid(std::string(key) + " must be a boolean");
+    }
+    entry.fixed_lighting = args[0].value("fixed_lighting", false);
+    entry.full_bgm = args[0].value("full_bgm", false);
+    if (args[0].contains("light_time")) {
+        if (!args[0]["light_time"].is_number()) return Invalid("light_time must be a number from 0 up to 12");
+        const double light = args[0]["light_time"].get<double>();
+        if (!std::isfinite(light) || light < 0.0 || light >= 12.0) return Invalid("light_time must be a number from 0 up to 12");
+        entry.light_time = static_cast<float>(light);
+    }
+    if (areas.empty()) g_clock_areas.erase(std::string(mod_id));
+    else g_clock_areas[std::string(mod_id)] = std::move(entry);
+    // The area walked now starts its clock at once; one taken out of the list stops again.
+    RefreshClockAreaTimeStop();
+    return {ApiCallStatus::Ok, {{"areas", areas}}, {}};
+}
+
+// fishing.points_add({amount}): Fishing Points through the game's own wallet (0-9999).
+ApiCallResult FishingPointsAdd(const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"amount"})) {
+        return Invalid("fishing.points_add expects {amount}");
+    }
+    int amount = 0;
+    if (!ReadBoundedInt(args[0], "amount", -9999, 9999, amount)) return Invalid("amount must be a whole number from -9999 through 9999");
+    if (SaveData == nullptr) return Failed("the game has no active save data");
+    SaveData->AddFishingPoint(amount);
+    return {ApiCallStatus::Ok, {{"points", SaveData->GetFishingPoint()}}, {}};
+}
+
+// fishing.weights_set({multiplier, except?}): what every landed fish is worth in Fishing Points, but the fish kinds in
+// except (the Mardan and Baron Garayan, 5 and 17, in Enhanced). 1 gives them back.
+ApiCallResult FishingWeightsSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"multiplier", "except"})) {
+        return Invalid("fishing.weights_set expects {multiplier, except?}");
+    }
+    const Json &request = args[0];
+    if (!request.contains("multiplier") || !request["multiplier"].is_number()) return Invalid("multiplier must be a number");
+    const double multiplier = request["multiplier"].get<double>();
+    if (!std::isfinite(multiplier) || multiplier < 0.0 || multiplier > 100.0) return Invalid("multiplier must be from 0 through 100");
+    std::vector<int> except;
+    if (request.contains("except") && !ReadIntArray(request["except"], 0, 63, except)) {
+        return Invalid("except must be a list of fish kinds from 0 through 63");
+    }
+    if (!g_fish_weights.owner.empty() && g_fish_weights.owner != mod_id && g_fish_weights.multiplier != 1.0) {
+        return Failed("another mod (" + g_fish_weights.owner + ") already sets the fish weights");
+    }
+    g_fish_weights = multiplier == 1.0 ? FishWeights{} : FishWeights{std::string(mod_id), multiplier, std::set<int>(except.begin(), except.end())};
+    return {ApiCallStatus::Ok, {{"multiplier", multiplier}, {"except", except}}, {}};
+}
+
+// fishing.visible_set({area, visible}): the fish of this map's water show above it (the Queens Sea hides them).
+ApiCallResult FishingVisibleSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"area", "visible"})) {
+        return Invalid("fishing.visible_set expects {area, visible}");
+    }
+    int area = -1;
+    if (!ReadBoundedInt(args[0], "area", 0, 99, area)) return Invalid("area must be a map number from 0 through 99");
+    if (!args[0].contains("visible") || !args[0]["visible"].is_boolean()) return Invalid("visible must be a boolean");
+    if (args[0]["visible"].get<bool>()) g_fish_visible_areas[std::string(mod_id)].insert(area);
+    else if (const auto owned = g_fish_visible_areas.find(mod_id); owned != g_fish_visible_areas.end()) owned->second.erase(area);
+    return {ApiCallStatus::Ok, {{"area", area}, {"visible", args[0]["visible"]}}, {}};
+}
+
+// world.town_bgm_silent_end_set({hour}): the hour the town music's silent window (4 to 11 in retail) ends, 4 through 12.
+ApiCallResult TownBgmSilentEndSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"hour"}) || !args[0].contains("hour") ||
+        !args[0]["hour"].is_number()) {
+        return Invalid("world.town_bgm_silent_end_set expects {hour}");
+    }
+    const double hour = args[0]["hour"].get<double>();
+    if (!std::isfinite(hour) || hour < 4.0 || hour > 12.0) return Invalid("hour must be from 4 through 12");
+    if (const std::string later = ChronicleConstantLaterHolder(mod_id, "town_bgm_start_hour"); !later.empty()) {
+        return Failed("the town music hour is set by mod '" + later + "', which loads later and wins");
+    }
+    // One storage: the constant town_bgm_start_hour (game.constants_set); 11 is the game's, so it gives this call's hour back.
+    ChronicleConstantWrite(mod_id, "town_bgm_start_hour", hour == 11.0 ? std::nullopt : std::optional<double>(hour));
+    return {ApiCallStatus::Ok, {{"hour", static_cast<float>(hour)}}, {}};
+}
+
+// fishing.bite_distance_set({distance}): how near a fish must be to eat the bait (retail 1.0).
+ApiCallResult FishingBiteDistanceSet(std::string_view mod_id, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !OnlyFields(args[0], {"distance"}) || !args[0].contains("distance") ||
+        !args[0]["distance"].is_number()) {
+        return Invalid("fishing.bite_distance_set expects {distance}");
+    }
+    const double distance = args[0]["distance"].get<double>();
+    if (!std::isfinite(distance) || distance < 0.25 || distance > 8.0) return Invalid("distance must be from 0.25 through 8");
+    if (const std::string later = ChronicleConstantLaterHolder(mod_id, "fishing_bite_radius"); !later.empty()) {
+        return Failed("the bite distance is set by mod '" + later + "', which loads later and wins");
+    }
+    // One storage: the constant fishing_bite_radius (game.constants_set); 1 is the game's, so it gives this call's distance back.
+    ChronicleConstantWrite(mod_id, "fishing_bite_radius", distance == 1.0 ? std::nullopt : std::optional<double>(distance));
+    return {ApiCallStatus::Ok, {{"distance", static_cast<float>(distance)}}, {}};
+}
+
+void UnloadTownOps(std::string_view mod_id) {
+    if (mod_id.empty() || g_town_ally_rules.owner == mod_id) ChronicleConstantWrite(g_town_ally_rules.owner, "xiao_fp_height", std::nullopt);
+    const bool all = mod_id.empty();
+    if (all) g_talk_option_provider_registered = false; // the test's dialog framework starts empty
+    std::erase_if(g_talk_overrides, [&](const auto &entry) { return all || entry.second.owner == mod_id; });
+    std::erase_if(g_talk_options, [&](const TalkOption &option) { return all || option.owner == mod_id; });
+    if (all || g_town_menu_rule.owner == mod_id) g_town_menu_rule = {};
+    if (all || g_town_ally_rules.owner == mod_id) g_town_ally_rules = {};
+    if (all || g_fish_weights.owner == mod_id) g_fish_weights = {};
+    if (all) {
+        g_clock_areas.clear();
+        g_fish_visible_areas.clear();
+    } else {
+        g_clock_areas.erase(std::string(mod_id));
+        g_fish_visible_areas.erase(std::string(mod_id));
+    }
+    RefreshClockAreaTimeStop(); // a cleared or unloaded area's clock stops again
+    g_pending_talk_override_set = false;
+}
+
+bool AllyWalking() { return mode == GAME_MODE_EDIT && g_town_loaded_character != CHARA_TOAN; }
 
 // characters.register_playable: a playable character past the game's six (playable_chara.hpp), e.g. the Gauntlet's
 // Opar. He takes the next index (6, 7, ...) and keeps it; a mod that registers the same id again updates him.
@@ -1605,13 +2269,15 @@ ApiCallResult GetPlayer(const Json &args) {
                    {"hp", status->hp[character_id]},
                    {"max_hp", status->max_hp[character_id]},
                    {"water", status->water_now[character_id]},
-                   {"max_water", status->water_max[character_id]}};
+                   {"max_water", status->water_max[character_id]},
+                   {"defense", status->defense[character_id]}};
     const int equipped = status->equipped_weapon_slot[character_id];
     if (equipped >= 0 && equipped < 11) {
         const auto &weapon = status->chara_weapons[character_id][equipped];
         if (weapon.item_no >= ITEM_WEAPON_START) result["weapon"] = {{"id", "chronicle:weapon:" + std::to_string(weapon.item_no)},
             {"item_no", weapon.item_no}, {"slot", equipped}, {"attack", weapon.attack}, {"endurance", weapon.endurance},
-            {"speed", weapon.speed}, {"durability", weapon.durability_f}, {"durability_max", weapon.durability}};
+            {"speed", weapon.speed}, {"durability", weapon.durability_f}, {"durability_max", weapon.durability},
+            {"best_elem", static_cast<int>(weapon.best_elem)}, {"active_element", static_cast<int>(weapon.best_elem)}};
     }
     if (IsActiveDungeonStatus(status)) {
         float position[4]{};
@@ -2308,7 +2974,7 @@ bool TownCharacterAvailable(int character_id) {
 
 ApiCallResult GetTownActivePartyMember(const Json &args) {
     if (!args.is_array() || !args.empty()) return Invalid("party.town_active takes no arguments");
-    if (mode != GAME_MODE_EDIT || MapNo < 0 || MapNo >= TOWN_COUNT) {
+    if (!InTownScene()) {
         return Failed("town character selection requires an active town scene");
     }
     if (!TownCharacterAvailable(g_town_character)) g_town_character = CHARA_TOAN;
@@ -2324,7 +2990,7 @@ ApiCallResult SetTownActivePartyMember(const Json &args) {
     if (!ReadCharacterId(args[0], target_id)) {
         return Invalid("id must name a Chronicle playable character: toan, xiao, goro, ruby, ungaga, osmond, or a registered one");
     }
-    if (mode != GAME_MODE_EDIT || GameMode != ED_MODE_WALK || MapNo < 0 || MapNo >= TOWN_COUNT) {
+    if (!InTownScene() || GameMode != ED_MODE_WALK) {
         return Failed("town character selection requires an active town scene");
     }
     if (!TownCharacterAvailable(target_id)) return Failed("the selected character has not joined the native party");
@@ -2806,7 +3472,8 @@ ApiCallResult GetWorld(const Json &args) {
     const bool in_dungeon = mode == GAME_MODE_DUNGEON;
     const ModLocation *active_location = mode == GAME_MODE_EDIT ? FindModLocationByMapId(MapNo) : nullptr;
     const bool valid_area_id = area_id >= 0 && area_id <= 6;
-    if (!valid_area_id && active_location == nullptr) {
+    // A new game before its first dungeon has no current dungeon index (-1): the town is walked, area_id is null.
+    if (!valid_area_id && active_location == nullptr && area_id != -1) {
         return Failed("the saved world area id is out of range");
     }
     const float native_time = SaveData->GetNowTime();
@@ -2816,14 +3483,16 @@ ApiCallResult GetWorld(const Json &args) {
     Json result = { {"context", in_dungeon ? "dungeon" : active_location != nullptr ? "location" : "georama"},
                     {"day", SaveData->GetDay()},
                     {"area_id", valid_area_id ? Json(area_id) : Json(nullptr)},
-                    {"map_id", in_dungeon ? selectMapNo : active_location != nullptr ? MapNo : area_id},
+                    {"map_id", in_dungeon ? selectMapNo : active_location != nullptr || !valid_area_id ? MapNo : area_id},
                     {"sub_map_id", nullptr},
                     {"location_id", active_location == nullptr ? Json(nullptr) : Json(ChronicleModLocationStableId(*active_location))},
                     {"dungeon_id", in_dungeon ? Json(selectMapNo) : Json(nullptr)},
                     {"floor_id", in_dungeon && status->cur_floor >= 0 ? Json(status->cur_floor) : Json(nullptr)},
+                    {"game_cleared", GameClearFlag != 0}, // the game's GameClearFlag (set by the ending's save, memcard.cpp)
                     {"time", {{"fraction", native_time / 12.0f}, {"native_time", native_time},
                                {"native_cycle_hours", 12}}} };
     if (in_dungeon && NowDngMap != nullptr) {
+        if (NowMonstorUnit != nullptr) result["monsters_left"] = NowMonstorUnit->GetMonstorNum(); // MoonFactory
         result["room_count"] = NowDngMap->room_num;
         result["floor_seed"] = NowDngMap->map_seed;
         result["back_floor"] = NowDngMap == &UraDungeonMap;
@@ -2832,6 +3501,11 @@ ApiCallResult GetWorld(const Json &args) {
         result["chest_bonus_percent"] = DngChestBonusPercent;
         // Playing on the floor: false while it loads (its floor and seed aren't settled then), in a menu or a scene.
         result["walking"] = gameTask == GAME_TASK_PLAY && BtGameModeFlag == BT_GAME_MODE_PLAY;
+        // MoonFactory: the pause / battle menu or a mod's menu is up; the HUD is drawn (no menu, scene or message hides it).
+        result["paused"] = gameTask == GAME_TASK_PAUSE; // the pause screen only
+        result["menu_open"] = (gameTask >= GAME_TASK_MENU_OPEN && gameTask <= GAME_TASK_MENU_CLOSE) ||
+                              gameTask == GAME_TASK_MOD_CHOICE || gameTask == GAME_TASK_MOD_MENU || BattleMenuFlag != 0;
+        result["hud_visible"] = gameTask == GAME_TASK_PLAY && BtGameModeFlag == BT_GAME_MODE_PLAY && BattleMenuFlag == 0 && BtEventMode == 0;
     }
     if (mode == GAME_MODE_EDIT && MapNo >= 0) result["map_no"] = MapNo; // the town, house or field the player is in
     if (mode == GAME_MODE_EDIT && MapNo >= 0 && MapNo < TOWN_COUNT) {
@@ -4287,26 +4961,33 @@ ApiCallResult SetOpenedChests(const Json &args) {
 }
 
 // dungeons.chests_get: the chests on the floor the player is on, by the numbers game.chest.opened and
-// dungeons.set_opened_chests use. A mimic's box is left out.
+// dungeons.set_opened_chests use. A mimic's box is listed with mimic = true.
 ApiCallResult GetChests(const Json &args) {
-    if (!args.is_array() || args.size() > 1 || (args.size() == 1 && !(args[0].is_object() && args[0].empty()))) {
-        return Invalid("dungeons.chests_get takes no arguments");
+    if (!args.is_array() || args.size() > 1 || (args.size() == 1 && (!args[0].is_object() || args[0].size() > 1 ||
+                                                                     (args[0].size() == 1 && !args[0].contains("back_floor"))))) {
+        return Invalid("expected no arguments or {back_floor = true or false}");
     }
     if (!NowDngMap || !UserStatus || mode != GAME_MODE_DUNGEON) return Failed("no dungeon floor is loaded");
+    // MoonFactory: back_floor names the side; the default is the floor the player is on
+    CDungeonMap *floor_map = NowDngMap;
+    if (args.size() == 1 && args[0].contains("back_floor")) {
+        if (!args[0]["back_floor"].is_boolean()) return Invalid("back_floor must be true or false");
+        floor_map = args[0]["back_floor"].get<bool>() ? &UraDungeonMap : &MainDungeonMap;
+    }
     Json chests = Json::array();
     for (int chest = 0; chest < DNG_BOX_MAX; ++chest) {
-        const auto &box = NowDngMap->boxes[chest];
+        const auto &box = floor_map->boxes[chest];
         if (box.used == 0) continue;
         bool openable = false;
-        for (const auto &event : NowDngMap->events) {
+        for (const auto &event : floor_map->events) {
             if (event.index == chest && event.kind == DNG_EVENT_MIMIC) { openable = false; break; }
             if (event.index == chest && event.kind == DNG_EVENT_TREASURE_BOX) openable = true;
         }
-        if (!openable && box.closed != 0) continue; // a mimic
+        const bool mimic = !openable && box.closed != 0; // a mimic's box: listed so positions line up (MoonFactory)
         chests.push_back({{"chest", chest}, {"large", box.kind == TREASURE_BOX_LARGE}, {"opened", box.closed == 0},
-                          {"item_id", box.item_no}, {"x", box.pos[0]}, {"z", box.pos[2]}});
+                          {"item_id", box.item_no}, {"trap", box.trap_no}, {"mimic", mimic}, {"x", box.pos[0]}, {"z", box.pos[2]}});
     }
-    return {ApiCallStatus::Ok, {{"back_floor", NowDngMap == &UraDungeonMap}, {"chests", chests}}, {}};
+    return {ApiCallStatus::Ok, {{"back_floor", floor_map == &UraDungeonMap}, {"chests", chests}}, {}};
 }
 
 // dungeons.set_seed: the next floor built for the first time is built from this seed (once), so a mod that keeps a
@@ -4618,17 +5299,19 @@ ApiCallResult GetEntity(const Json &args) {
     return {ApiCallStatus::Ok, std::move(result), {}};
 }
 
+bool ZonedFloorShown();
 ApiCallResult SetEntityStats(const Json &args) {
     if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !args[0].contains("entity")) {
         return Invalid("expected {entity = generation_checked_handle, hp?, max_hp?, defense?, reward_exp?, reward_money?, drop_item?, "
-                       "damage_scale?, hit_reach?, hit_share?, vulnerable?}");
+                       "damage_scale?, hit_reach?, hit_share?, vulnerable?, item_resist?, gold_drop_chance?, anger_frames?, poison?}");
     }
     const Json &request = args[0];
     for (auto field = request.begin(); field != request.end(); ++field) {
         if (field.key() != "entity" && field.key() != "hp" && field.key() != "max_hp" &&
             field.key() != "defense" && field.key() != "reward_exp" && field.key() != "reward_money" &&
             field.key() != "drop_item" && field.key() != "damage_scale" && field.key() != "hit_reach" &&
-            field.key() != "hit_share" && field.key() != "vulnerable") {
+            field.key() != "hit_share" && field.key() != "vulnerable" && field.key() != "item_resist" &&
+            field.key() != "gold_drop_chance" && field.key() != "anger_frames" && field.key() != "poison") {
             return Invalid("entities.set_stats contains an unsupported field");
         }
     }
@@ -4670,6 +5353,26 @@ ApiCallResult SetEntityStats(const Json &args) {
     const bool set_vulnerable = request.contains("vulnerable");
     if (set_vulnerable && !request["vulnerable"].is_boolean()) return Invalid("vulnerable must be true or false");
     const bool requested_vulnerable = set_vulnerable && request["vulnerable"].get<bool>();
+    // MoonFactory: item_resist (the share of an item's damage it takes, 0 = immune), gold_drop_chance, anger_frames, poison
+    bool set_item_resist = request.contains("item_resist"), set_gold_chance = request.contains("gold_drop_chance");
+    bool set_anger = request.contains("anger_frames"), set_poison = request.contains("poison");
+    int requested_item_resist = 0, requested_gold_chance = 0, requested_anger = 0;
+    // A bad new field is refused on its own (listed in "refused"); the others in the same call still apply.
+    Json refused = Json::object();
+    if (set_item_resist && !ReadBoundedInt(request, "item_resist", 0, 100, requested_item_resist)) {
+        set_item_resist = false; refused["item_resist"] = "must be 0..100";
+    }
+    if (set_gold_chance && !ReadBoundedInt(request, "gold_drop_chance", 0, 100, requested_gold_chance)) {
+        set_gold_chance = false; refused["gold_drop_chance"] = "must be 0..100";
+    }
+    // anger_timer is the monster's raw word: above 0 it doubles the damage its attacks do, and its script flag bits live in it
+    // too (the champion's 5177344 = 0x4F0000 is such a word), so any non-negative int is taken as it is.
+    if (set_anger && !ReadBoundedInt(request, "anger_frames", 0, 2147483647, requested_anger)) {
+        set_anger = false; refused["anger_frames"] = "must be an integer 0..2147483647 (the raw anger word)";
+    }
+    if (set_poison && !request["poison"].is_boolean()) {
+        set_poison = false; refused["poison"] = "must be true or false";
+    }
     int requested_hp = 0, requested_max_hp = 0, requested_defense = 0;
     int requested_exp = 0, requested_money = 0;
     int requested_drop = -1;
@@ -4700,9 +5403,23 @@ ApiCallResult SetEntityStats(const Json &args) {
         return Failed("the entity handle is stale because its monster slot was reused");
     }
     MONSTOR &monster = unit->monster[slot];
-    if (monster.state != 2 || monster.hp <= 0 || monster.max_hp <= 0 || monster.hp > monster.max_hp ||
-        monster.revealed == 0) {
-        return Failed("stats can only be changed on a live, revealed Chronicle enemy");
+    // MoonFactory: a dormant monster (state other than 2, or not yet revealed) can be changed too
+    if (monster.state == -1 || monster.hp <= 0 || monster.max_hp <= 0 || monster.hp > monster.max_hp) {
+        return Failed("stats can only be changed on a live Chronicle enemy (dormant ones included)");
+    }
+    // MoonFactory: a floor-gate key moved onto an enemy (the champion hands its key on) must not land on an enemy that already
+    // carries a gate key of its own: that key would be overwritten and lost. A clear failure, nothing is changed.
+    if (set_drop && requested_drop != monster.drop_item && requested_drop >= 0 && ZonedFloorShown()) {
+        const auto is_gate_key = [](int item) {
+            for (int g = 0; g < DngZoneGateCount; ++g) {
+                if (DngZoneGateTable[g].key_item == item) return true;
+            }
+            return false;
+        };
+        if (is_gate_key(requested_drop) && is_gate_key(monster.drop_item)) {
+            return Failed("key move refused: this enemy already carries a gate key (drop_item " + std::to_string(monster.drop_item) +
+                          "); give the key to an enemy that holds none");
+        }
     }
     const int hp_before = monster.hp;
     const int max_hp_before = monster.max_hp;
@@ -4714,6 +5431,8 @@ ApiCallResult SetEntityStats(const Json &args) {
     const float hit_reach_before = g_monster_hit_reach[slot];
     const bool hit_share_before = g_monster_hit_share[slot];
     const bool vulnerable_before = g_monster_vulnerable[slot];
+    const int item_resist_before = monster.item_damage_rate, gold_chance_before = monster.money_chance;
+    const int anger_before = monster.anger_timer, poison_before = monster.poison_timer;
     const int final_max_hp = set_max_hp ? requested_max_hp : monster.max_hp;
     if (set_hp && requested_hp > final_max_hp) return Invalid("hp cannot exceed the enemy's resulting max_hp");
     int final_hp = monster.hp;
@@ -4730,6 +5449,10 @@ ApiCallResult SetEntityStats(const Json &args) {
     if (set_exp) monster.exp = requested_exp;
     if (set_money) monster.money = requested_money;
     if (set_drop) monster.drop_item = static_cast<s16>(requested_drop);
+    if (set_item_resist) monster.item_damage_rate = static_cast<s16>(requested_item_resist);
+    if (set_gold_chance) monster.money_chance = requested_gold_chance;
+    if (set_anger) monster.anger_timer = requested_anger;
+    if (set_poison) monster.poison_timer = request["poison"].get<bool>() ? (monster.poison_timer > 0 ? monster.poison_timer : 180) : 0;
     if (set_damage_scale) g_monster_damage_scales[slot] = requested_damage_scale;
     if (set_hit_reach) g_monster_hit_reach[slot] = requested_hit_reach;
     if (set_hit_share) g_monster_hit_share[slot] = requested_hit_share;
@@ -4738,17 +5461,23 @@ ApiCallResult SetEntityStats(const Json &args) {
                          defense_before != monster.defense || exp_before != monster.exp || money_before != monster.money ||
                          drop_before != monster.drop_item || damage_scale_before != g_monster_damage_scales[slot] ||
                          hit_reach_before != g_monster_hit_reach[slot] || hit_share_before != g_monster_hit_share[slot] ||
-                         vulnerable_before != g_monster_vulnerable[slot];
+                         vulnerable_before != g_monster_vulnerable[slot] || item_resist_before != monster.item_damage_rate ||
+                         gold_chance_before != monster.money_chance || anger_before != monster.anger_timer || poison_before != monster.poison_timer;
     return {ApiCallStatus::Ok,
             {{"entity", handle}, {"changed", changed},
              {"previous", {{"hp", hp_before}, {"max_hp", max_hp_before}, {"defense", defense_before},
                            {"reward_exp", exp_before}, {"reward_money", money_before}, {"drop_item", drop_before},
                            {"damage_scale", damage_scale_before}, {"hit_reach", hit_reach_before},
-                           {"hit_share", hit_share_before}, {"vulnerable", vulnerable_before}}},
+                           {"hit_share", hit_share_before}, {"vulnerable", vulnerable_before},
+                           {"item_resist", item_resist_before}, {"gold_drop_chance", gold_chance_before},
+                           {"anger_frames", anger_before}, {"poison", poison_before > 0}}},
              {"current", {{"hp", monster.hp}, {"max_hp", monster.max_hp}, {"defense", monster.defense},
                            {"reward_exp", monster.exp}, {"reward_money", monster.money}, {"drop_item", monster.drop_item},
                            {"damage_scale", g_monster_damage_scales[slot]}, {"hit_reach", g_monster_hit_reach[slot]},
-                           {"hit_share", g_monster_hit_share[slot]}, {"vulnerable", g_monster_vulnerable[slot]}}}}, {}};
+                           {"hit_share", g_monster_hit_share[slot]}, {"vulnerable", g_monster_vulnerable[slot]},
+                           {"item_resist", monster.item_damage_rate}, {"gold_drop_chance", monster.money_chance},
+                           {"anger_frames", monster.anger_timer}, {"poison", monster.poison_timer > 0}}},
+             {"refused", refused}}, {}};
 }
 
 // A boss cast's shared script integers (SET_GLOBAL_INT), through a live member: what a part of the fight would have
@@ -4797,7 +5526,7 @@ ApiCallResult SetEntityScriptInt(const Json &args) {
 ApiCallResult SetEntityScale(std::string_view owner, const Json &args) {
     if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !args[0].contains("entity") ||
         !args[0].contains("scale")) {
-        return Invalid("expected {entity = generation_checked_handle, scale = multiplier from 0.5 to 3.0}");
+        return Invalid("expected {entity = generation_checked_handle, scale = multiplier from 0.05 to 3.0}");
     }
     for (auto field = args[0].begin(); field != args[0].end(); ++field) {
         if (field.key() != "entity" && field.key() != "scale") return Invalid("entities.scale_set accepts only entity and scale");
@@ -4808,10 +5537,10 @@ ApiCallResult SetEntityScale(std::string_view owner, const Json &args) {
     if (!ReadId(args[0]["entity"], handle) || !ReadMonsterHandle(handle, slot, generation)) {
         return Invalid("entity must be a generation-checked Chronicle monster handle");
     }
-    if (!args[0]["scale"].is_number()) return Invalid("scale must be a finite multiplier from 0.5 to 3.0");
+    if (!args[0]["scale"].is_number()) return Invalid("scale must be a finite multiplier from 0.05 to 3.0");
     const double requested = args[0]["scale"].get<double>();
-    if (!std::isfinite(requested) || requested < 0.5 || requested > 3.0) {
-        return Invalid("scale must be a finite multiplier from 0.5 to 3.0");
+    if (!std::isfinite(requested) || requested < 0.05 || requested > 3.0) {
+        return Invalid("scale must be a finite multiplier from 0.05 to 3.0");
     }
     CDngStatusData *status = CurrentStatus();
     CMonstorUnit *unit = NowMonstorUnit;
@@ -4819,8 +5548,8 @@ ApiCallResult SetEntityScale(std::string_view owner, const Json &args) {
     PrepareMonsterHandleUnit(unit);
     if (EnsureMonsterHandleGeneration(unit, slot) != generation) return Failed("the entity handle is stale because its monster slot was reused");
     const MONSTOR &monster = unit->monster[slot];
-    if (monster.state != 2 || monster.hp <= 0 || monster.revealed == 0) {
-        return Failed("scale can only be changed on a live, revealed Chronicle enemy");
+    if (monster.state == -1 || monster.hp <= 0) { // MoonFactory: dormant monsters too
+        return Failed("scale can only be changed on a live Chronicle enemy");
     }
     ChronicleEntityScaleRecord &record = g_monster_scale_records[slot];
     if (record.generation != generation || record.unit != unit) {
@@ -5405,11 +6134,16 @@ ApiCallResult HealCombatEnemy(const Json &args) {
 
 ApiCallResult QueryEntities(const Json &args) {
     if (!args.is_array() || args.size() > 1 || (args.size() == 1 && !args[0].is_object())) {
-        return Invalid("expected no arguments or {type = 'monster'}");
+        return Invalid("expected no arguments or {type = 'monster', all = false}");
     }
+    bool all_slots = false; // MoonFactory: all = true lists every monster of the floor, dormant ones too, with their state
     if (!args.empty()) {
         for (auto field = args[0].begin(); field != args[0].end(); ++field) {
-            if (field.key() != "type") return Invalid("unsupported entity query filter");
+            if (field.key() != "type" && field.key() != "all") return Invalid("unsupported entity query filter");
+        }
+        if (args[0].contains("all")) {
+            if (!args[0]["all"].is_boolean()) return Invalid("all must be true or false");
+            all_slots = args[0]["all"].get<bool>();
         }
         const auto type = args[0].find("type");
         if (type != args[0].end() && (!type->is_string() || type->get<std::string>() != "monster")) {
@@ -5426,13 +6160,15 @@ ApiCallResult QueryEntities(const Json &args) {
     Json entities = Json::array();
     for (int slot = 0; slot < MONSTOR_SLOT_MAX; ++slot) {
         const MONSTOR &monster = NowMonstorUnit->monster[slot];
-        if (monster.state != 2 || monster.hp <= 0) continue;
+        if (all_slots ? (monster.state == -1 || monster.max_hp <= 0) : (monster.state != 2 || monster.hp <= 0)) continue;
         const std::uint32_t generation = EnsureMonsterHandleGeneration(NowMonstorUnit, slot);
         const ChronicleMonsterHandleRecord &record = g_monster_handle_records[slot];
         Json entity = {{"id", "chronicle:monster-slot:" + std::to_string(slot)},
                        {"entity_id", MonsterHandleId(slot, generation)},
                             {"type", "monster"},
                             {"slot", slot},
+                            {"state", monster.state == -1 ? -1 : (monster.hp <= 0 ? 0 : (monster.state == 2 ? 2 : 1))}, // -1 empty, 0 dead, 1 dormant, 2 awake
+                            {"player_distance", monster.player_distance},
                             {"revealed", monster.revealed != 0},
                             {"definition", { {"kind", monster.kind}, {"family", monster.attachment_kind},
                                                {"name_id", monster.name_no}, {"drop_item", monster.drop_item} }},
@@ -6355,10 +7091,10 @@ ApiCallResult GetQuickItemSlots(const Json &args) {
                                           ? GetCommonItemInfo(item_no)
                                           : nullptr;
         if (common == nullptr || common->kind != ITEMKIND_ITEM) {
-            slots.push_back({{"slot", index + 1}, {"item_no", nullptr}, {"id", nullptr}, {"count", 0}});
+            slots.push_back({{"slot", index + 1}, {"item_no", nullptr}, {"id", nullptr}, {"count", 0}, {"selected", itemNowSel == index + 1}});
             continue;
         }
-        slots.push_back({{"slot", index + 1}, {"item_no", item_no}, {"id", ItemStableId(item_no)}, {"count", count}});
+        slots.push_back({{"slot", index + 1}, {"item_no", item_no}, {"id", ItemStableId(item_no)}, {"count", count}, {"selected", itemNowSel == index + 1}});
     }
     return {ApiCallStatus::Ok, std::move(slots), {}};
 }
@@ -6982,6 +7718,7 @@ Json WeaponDefinitionJson(int item_no, const COM_ITEM_INFO &common, const WEAPON
                    {"elements", std::move(elements)},
                    {"monster_effectiveness", std::move(monster_effectiveness)},
                    {"socket_count", weapon.hole_num},
+                   {"hole", Json::array({weapon.hole[0], weapon.hole[1], weapon.hole[2], weapon.hole[3], weapon.hole[4], weapon.hole[5]})},
                    {"experience", {{"base", weapon.exp_base}, {"per_level", weapon.exp_per_level}}},
                    {"chain_position", weapon.chain_pos},
                    {"build_up_masks", {weapon.buildup_mask0, weapon.buildup_mask1}},
@@ -7033,6 +7770,8 @@ Json WeaponDefinitionJson(int item_no, const COM_ITEM_INFO &common, const WEAPON
                                                              static_cast<unsigned char>(owned.vs_monster[7]),
                                                              static_cast<unsigned char>(owned.vs_monster[8]),
                                                              static_cast<unsigned char>(owned.vs_monster[9])})},
+                                 {"best_elem", static_cast<int>(owned.best_elem)},
+                                 {"active_element", static_cast<int>(owned.best_elem)}, // the element in use; -1 = none
                                  {"flags", static_cast<std::uint16_t>(owned.flags)},
                                  {"experience", owned.experience},
                                  {"synthesis_count", owned.synthesis_count}});
@@ -7634,8 +8373,19 @@ ApiCallResult RemoveItems(const Json &args) {
     }
     const Json &query = args[0];
     int item_no = 0;
-    if (!ReadItemNumber(query, item_no)) {
-        return Invalid("expected a Chronicle item number or stable item id");
+    int named_quick_slot = 0; // 1-3 when the call names a quick slot: that slot itself is decremented
+    // MoonFactory: {selected = true} takes from the selected quick slot (items.quick_slots `selected`)
+    if (query.contains("quick_slot") || (query.contains("selected") && query["selected"].is_boolean() && query["selected"].get<bool>())) {
+        CDngStatusData *quick = CurrentStatus();
+        if (quick == nullptr) return Failed("the game has no active save inventory");
+        int quick_slot = itemNowSel;
+        if (query.contains("quick_slot") && !ReadBoundedInt(query, "quick_slot", 1, 3, quick_slot)) return Invalid("quick_slot is 1-3");
+        if (quick_slot < 1 || quick_slot > 3) return Failed("no quick slot is selected");
+        item_no = quick->item_pack.quick_item_slot[quick_slot - 1];
+        if (quick->item_pack.quick_item_qty[quick_slot - 1] <= 0) return Failed("that quick slot is empty");
+        named_quick_slot = quick_slot;
+    } else if (!ReadItemNumber(query, item_no)) {
+        return Invalid("expected a Chronicle item number or stable item id, or {quick_slot = 1-3} (or {selected = true}: the selected slot)");
     }
     const COM_ITEM_INFO *common = GetCommonItemInfo(item_no);
     const ITEM_DATA *item = GetItemData(item_no);
@@ -7655,6 +8405,19 @@ ApiCallResult RemoveItems(const Json &args) {
     const int capacity = status->item_pack.num;
     if (capacity < 0 || capacity > 103) return Failed("the saved item-pack capacity is out of range");
 
+    if (named_quick_slot != 0) { // takes from that slot only, never from the bag or another slot
+        auto &quantity = status->item_pack.quick_item_qty[named_quick_slot - 1];
+        const int taken = std::min<int>(requested, quantity);
+        quantity = static_cast<std::remove_reference_t<decltype(quantity)>>(quantity - taken);
+        if (quantity <= 0) {
+            quantity = 0;
+            status->item_pack.quick_item_slot[named_quick_slot - 1] = -1;
+        }
+        return {ApiCallStatus::Ok,
+                {{"id", ItemStableId(item_no)}, {"requested", requested}, {"removed", taken},
+                 {"remaining", GetNowItemNum(static_cast<short>(item_no), &status->item_pack)}},
+                {}};
+    }
     const int before = GetNowItemNum(static_cast<short>(item_no), &status->item_pack);
     int removed = 0;
     while (removed < requested && GetNowItemNum(static_cast<short>(item_no), &status->item_pack) > 0) {
@@ -9664,6 +10427,485 @@ ApiCallResult SetFloorSelect(std::string_view owner, const Json &args) {
         g_floor_select_owner = std::string(owner);
     }
     return {ApiCallStatus::Ok, {{"enabled", g_floor_select_owner.empty()}}, {}};
+}
+
+bool NoArguments(const Json &args) {
+    return args.is_array() && (args.empty() || (args.size() == 1 && args[0].is_object() && args[0].empty()));
+}
+
+// dungeons.limit_zone_set {dungeon = 0-5, floor = 0-24, zone}: the restriction zone of a floor (the save keeps it): -1 or
+// 255 none, 0-5 only that character fights, 10 no weapon change, 11 thirst. dungeons.limit_zone_get {dungeon, floor}.
+ApiCallResult LimitZone(const Json &args, bool set) {
+    const std::string usage = set ? "expected {dungeon = 0-5, floor = 0-24, zone = -1 (or 255), 0-5, 10 or 11}" : "expected {dungeon = 0-5, floor = 0-24}";
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != (set ? 3u : 2u)) return Invalid(usage);
+    int dungeon = 0, floor = 0, zone = -1;
+    if (!ReadBoundedInt(args[0], "dungeon", 0, 5, dungeon) || !ReadBoundedInt(args[0], "floor", 0, 24, floor)) return Invalid(usage);
+    CDngStatusData *status = CurrentStatus();
+    if (status == nullptr) return Failed("the game has no active save data");
+    const int previous = static_cast<int>(static_cast<signed char>(status->res_limit_zone_id[dungeon][floor]));
+    if (set) {
+        if (!ReadBoundedInt(args[0], "zone", -1, 255, zone)) return Invalid(usage);
+        if (zone == 255) zone = -1;
+        if (zone != -1 && !(zone >= 0 && zone <= 5) && zone != 10 && zone != 11) return Invalid(usage);
+        status->res_limit_zone_id[dungeon][floor] = static_cast<char>(zone);
+    }
+    return {ApiCallStatus::Ok, {{"dungeon", dungeon}, {"floor", floor}, {"zone", set ? zone : previous}, {"previous", previous}}, {}};
+}
+
+// input.pad_get: the game's own pad word, keyboard and gamepad together (PAD_* bits): on (held) and down (pressed this frame).
+ApiCallResult GetPadWord(const Json &args) {
+    if (!NoArguments(args)) return Invalid("input.pad_get takes no arguments");
+    return {ApiCallStatus::Ok, {{"buttons", GamePad.GetPadOn()}, {"on", GamePad.GetPadOn()}, {"down", GamePad.GetPadDown()}}, {}};
+}
+
+// dungeons.leave: leave the dungeon for its town at once, from a floor or from the floor menu (what the PS2 debug
+// command 170 does). From a floor the game's own exit fade runs; from the floor menu the menu closes and the town loads.
+ApiCallResult LeaveDungeon(const Json &args) {
+    if (!NoArguments(args)) return Invalid("dungeons.leave takes no arguments");
+    if (mode != GAME_MODE_DUNGEON) return Failed("dungeons.leave needs a dungeon");
+    if (NextMapNo >= 0) return Failed("a native map transition is already pending");
+    static constexpr int kTowns[DUNGEON_COUNT] = {0, 1, 0x13, 0x2A, 0x17, 0x26, 0x3C};
+    if (selectMapNo < 0 || selectMapNo >= DUNGEON_COUNT) return Failed("this dungeon has no town to leave for");
+    if (DEnterMenu.state == DUN_ENTER_SELECT || DEnterMenu.state == DUN_ENTER_FADE_IN) {
+        GamePad.AutoRepeatOff();
+        GamePad.MenuModeOff();
+        MapJump(kTowns[selectMapNo], -1);
+        return {ApiCallStatus::Ok, {{"queued", true}, {"from", "floor_select"}}, {}};
+    }
+    if (gameTask != GAME_TASK_PLAY || BtGameModeFlag != BT_GAME_MODE_PLAY) return Failed("the party can leave only while playing a floor, or from the floor menu");
+    gameTask = GAME_TASK_ESCAPE_INIT; // the game's own escape: its light, then the exit fade to the dungeon's town
+    return {ApiCallStatus::Ok, {{"queued", true}, {"from", "floor"}}, {}};
+}
+
+// ---- Engine ops of the Enhanced port, combat group (plan/ENGINE_OPS.md E3, E4, E7-E11, E13, E16, E25) ----
+
+// game.return_to_title: the main loop leaves the town or dungeon for the title screen, as the pause menu's Quit does.
+bool g_return_to_title_pending = false;
+ApiCallResult ReturnToTitle(const Json &args) {
+    if (!NoArguments(args)) return Invalid("game.return_to_title takes no arguments");
+    if (mode != GAME_MODE_EDIT && mode != GAME_MODE_DUNGEON) return Failed("game.return_to_title needs a town or a dungeon");
+    if (NextMapNo >= 0) return Failed("a native map transition is already pending");
+    const bool already = g_return_to_title_pending;
+    g_return_to_title_pending = true;
+    return {ApiCallStatus::Ok, {{"queued", true}, {"already_queued", already}, {"from", mode == GAME_MODE_DUNGEON ? "dungeon" : "town"}}, {}};
+}
+
+
+// dungeons.deepest_floor_set: the floor menu's unlock, which the save keeps (floor_reached, a floor_id from 0).
+ApiCallResult SetDeepestFloor(const Json &args) {
+    const std::string usage = "expected {dungeon = 0-6, floor = floor_id from -1 (never entered) to the dungeon's last floor}";
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != 2 || !args[0].contains("dungeon") ||
+        !args[0].contains("floor")) {
+        return Invalid(usage);
+    }
+    int dungeon = -1, floor = 0;
+    if (!ReadBoundedInt(args[0], "dungeon", 0, DUNGEON_COUNT - 1, dungeon)) return Invalid(usage);
+    if (!ReadBoundedInt(args[0], "floor", -1, maxFloorTbl__3[dungeon] - 1, floor)) return Invalid(usage);
+    CDngStatusData *status = CurrentStatus();
+    if (status == nullptr) return Failed("the game has no active save data");
+    const int previous = status->floor_reached[dungeon];
+    status->floor_reached[dungeon] = static_cast<s8>(floor);
+    return {ApiCallStatus::Ok, {{"dungeon", dungeon}, {"previous", previous}, {"floor", floor}, {"changed", previous != floor}}, {}};
+}
+
+// dungeons.fountain_heal_set {enabled, thirst = true?}: the fountains (healing water) of the floor give no HP while enabled
+// is false. thirst = true (the default) still refills water; thirst = false stops the whole tick, HP and water, as
+// Enhanced's patch (PNACH RS-76: healingSpeed pinned at 10) does.
+std::string g_fountain_owner; // the mod that turned fountain healing off
+bool g_fountain_thirst = true;
+ApiCallResult SetFountainHeal(std::string_view owner, const Json &args) {
+    const std::string usage = "expected {enabled = true or false, thirst = true or false (default true)}";
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !args[0].contains("enabled") ||
+        !args[0]["enabled"].is_boolean()) {
+        return Invalid(usage);
+    }
+    for (auto f = args[0].begin(); f != args[0].end(); ++f) {
+        if (f.key() != "enabled" && f.key() != "thirst") return Invalid(usage);
+    }
+    bool thirst = true;
+    if (args[0].contains("thirst")) {
+        if (!args[0]["thirst"].is_boolean()) return Invalid(usage);
+        thirst = args[0]["thirst"].get<bool>();
+    }
+    if (!g_fountain_owner.empty() && g_fountain_owner != owner) return Failed("another mod already turned fountain healing off");
+    if (args[0]["enabled"].get<bool>()) {
+        g_fountain_owner.clear();
+        g_fountain_thirst = true;
+    } else {
+        g_fountain_owner = std::string(owner);
+        g_fountain_thirst = thirst;
+    }
+    return {ApiCallStatus::Ok, {{"enabled", g_fountain_owner.empty()}, {"thirst", g_fountain_thirst}}, {}};
+}
+
+// dungeons.bone_door_rule_set: with open_with = "square", a key-locked shortcut door (the Chronicle floors' bone/stone
+// key doors, dungeons.set_shortcuts) opens to the Square button without its key.
+std::string g_bone_door_owner;
+ApiCallResult SetBoneDoorRule(std::string_view owner, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != 1 || !args[0].contains("open_with") ||
+        !args[0]["open_with"].is_string()) {
+        return Invalid("expected {open_with = \"square\" or \"default\"}");
+    }
+    const std::string &rule = args[0]["open_with"].get_ref<const std::string &>();
+    if (rule != "square" && rule != "default") return Invalid("open_with is \"square\" or \"default\"");
+    if (!g_bone_door_owner.empty() && g_bone_door_owner != owner) return Failed("another mod already set the bone door rule");
+    if (rule == "square") g_bone_door_owner = std::string(owner);
+    else g_bone_door_owner.clear();
+    return {ApiCallStatus::Ok, {{"open_with", rule}}, {}};
+}
+
+// dungeons.battle_bgm_rule_set: with crossfade = "last_floor_only", the proximity battle-BGM crossfade (BtBattleMusic_Excg) and the
+// floor's ambient sound are skipped on every floor but the last (RS-08, Enhanced's "battle music" patch: music already
+// playing keeps playing). "default" gives the game's behaviour back.
+std::string g_battle_bgm_rule_owner;
+ApiCallResult SetBattleBgmRule(std::string_view owner, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != 1 || !args[0].contains("crossfade") ||
+        !args[0]["crossfade"].is_string()) {
+        return Invalid("expected {crossfade = \"last_floor_only\" or \"default\"}");
+    }
+    const std::string &rule = args[0]["crossfade"].get_ref<const std::string &>();
+    if (rule != "last_floor_only" && rule != "default") return Invalid("crossfade is \"last_floor_only\" or \"default\"");
+    if (!g_battle_bgm_rule_owner.empty() && g_battle_bgm_rule_owner != owner) return Failed("another mod already set the battle music rule");
+    if (rule == "last_floor_only") g_battle_bgm_rule_owner = std::string(owner);
+    else g_battle_bgm_rule_owner.clear();
+    return {ApiCallStatus::Ok, {{"crossfade", rule}}, {}};
+}
+
+// dungeons.funds_circle_multiplier_set: the money circles' arithmetic. up: the money circle adds up * Gilda + 10 (the
+// game: 1.2); down: the loss circle takes down * Gilda (the game: 0.2). {} gives the game's back.
+// MERGED STORAGE: up is the items branch's game.constants_set trap_money_multiplier (the same per-mod entry, written through
+// ChronicleConstantWrite); when several mods set it, the later mod in load order wins (as for the native claims), and within one mod
+// trap_money_multiplier wins over funds_circle_multiplier (ChronicleFundsCircleBonus). down has no constant and stays here
+// (first come: another mod's down is refused).
+std::string g_circle_funds_owner;
+float g_circle_funds_down = 0.2f;
+ApiCallResult SetCircleFunds(std::string_view owner, const Json &args) {
+    const std::string usage = "expected {up = 0..10 (default 1.2), down = 0..1 (default 0.2)}, or {} for the game's";
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object()) return Invalid(usage);
+    for (auto f = args[0].begin(); f != args[0].end(); ++f) {
+        if (f.key() != "up" && f.key() != "down") return Invalid(usage);
+        const double max = f.key() == "up" ? 10.0 : 1.0;
+        if (!f.value().is_number() || !std::isfinite(f.value().get<double>()) || f.value().get<double>() < 0.0 || f.value().get<double>() > max) return Invalid(usage);
+    }
+    if (!g_circle_funds_owner.empty() && g_circle_funds_owner != owner && (args[0].empty() || args[0].contains("down"))) {
+        return Failed("another mod already set the circle funds loss");
+    }
+    if (args[0].contains("up")) {
+        if (const std::string later = ChronicleConstantLaterHolder(owner, "trap_money_multiplier"); !later.empty()) {
+            return Failed("the circle funds are set by mod '" + later + "', which loads later and wins");
+        }
+    }
+    if (args[0].empty()) {
+        if (g_circle_funds_owner == owner) g_circle_funds_owner.clear();
+        ChronicleConstantWrite(owner, "trap_money_multiplier", std::nullopt);
+        if (g_circle_funds_owner.empty()) g_circle_funds_down = 0.2f;
+    } else {
+        if (args[0].contains("down")) g_circle_funds_owner = std::string(owner);
+        if (args[0].contains("up")) ChronicleConstantWrite(owner, "trap_money_multiplier", args[0]["up"].get<double>());
+        if (args[0].contains("down")) g_circle_funds_down = args[0]["down"].get<float>();
+    }
+    return {ApiCallStatus::Ok, {{"up", ChronicleCircleFundsUp()}, {"down", g_circle_funds_down}}, {}};
+}
+
+// effects.damage_number: a floating damage number over a live enemy, as the game draws its own.
+bool LiveMonster(const Json &entity, int &slot, std::string &error);
+ApiCallResult DamageNumber(const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != 2 || !args[0].contains("entity") ||
+        !args[0].contains("amount")) {
+        return Invalid("expected {entity, amount = 0..99999}");
+    }
+    int amount = 0;
+    if (!ReadBoundedInt(args[0], "amount", 0, 99999, amount)) return Invalid("amount must be an integer from 0 to 99999");
+    int slot = -1;
+    std::string error;
+    if (!LiveMonster(args[0]["entity"], slot, error)) return Failed(error);
+    if (NowHitValue == nullptr) return Failed("no damage numbers are loaded");
+    float at[4];
+    NowMonstorUnit->chara[slot][0].GetPosition(at);
+    at[1] += NowMonstorUnit->chara[slot][0].body_height;
+    HitValueEntry(NowHitValue, at, amount, amount == 0 ? HIT_VALUE_ZERO : HIT_VALUE_MONSTER, nullptr);
+    return {ApiCallStatus::Ok, {{"amount", amount}}, {}};
+}
+
+// combat.orb_damage_set: the damage of Ruby's orbs that are in flight (or still charging) now.
+ApiCallResult SetOrbDamage(const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || args[0].size() != 1 || !args[0].contains("damage")) {
+        return Invalid("expected {damage = 0..65535}");
+    }
+    int damage = 0;
+    if (!ReadBoundedInt(args[0], "damage", 0, 65535, damage)) return Invalid("damage must be an integer from 0 to 65535");
+    if (mode != GAME_MODE_DUNGEON || NowMainEffect == nullptr) return Failed("combat.orb_damage_set needs an active dungeon");
+    int orbs = 0;
+    for (int i = 0; i < NowMainEffect->slot_count && i < 8; ++i) {
+        if (NowMainEffect->active[i] != 0 && NowMainEffect->user_id[i] == CHARA_RUBY) {
+            NowMainEffect->damage[i] = damage;
+            ++orbs;
+        }
+    }
+    return {ApiCallStatus::Ok, {{"orbs", orbs}, {"damage", damage}}, {}};
+}
+
+// Chests and magic circles (dungeons.chests_set, dungeons.circles_set): requests are held for the next build of the
+// floor's events (they are laid down after game.dungeon.generated) and applied once, or applied now to the floor
+// that stands (now = true).
+bool ValidChestItem(int item) {
+    if (item < ITEM_ATTACH_START || item >= ITEM_WEAPON_END) return false;
+    const COM_ITEM_INFO *info = GetCommonItemInfo(item);
+    if (info == nullptr) return false;
+    return item < ITEM_WEAPON_START || GetWeaponDataInfo(item - ITEM_WEAPON_START) != nullptr;
+}
+struct ChestEdit { int index = 0; int item = -1; int large = -1; int trap = -1; };
+struct CircleEdit { int index = 0; int effect = 0; };
+struct FloorEditRequest {
+    std::string owner;
+    int side = 0; // 0 floor, 1 back floor
+    int dungeon = -1; // the dungeon and floor it was queued for (-1: queued outside a floor, stamped when one is built)
+    int floor = -1;
+    std::vector<ChestEdit> chests;
+    std::vector<CircleEdit> circles;
+};
+std::vector<FloorEditRequest> g_floor_edit_requests;
+// The floor the player is on (or is being built for): (dungeon, floor), or (-1, -1) outside a dungeon.
+std::pair<int, int> CurrentFloorTag() {
+    if (mode != GAME_MODE_DUNGEON || !UserStatus) return {-1, -1};
+    return {static_cast<int>(selectMapNo), static_cast<int>(UserStatus->cur_floor)};
+}
+
+bool IsMimicBox(const CDungeonMap *map, int chest) {
+    for (const auto &event : map->events) {
+        if (event.index == chest && event.kind == DNG_EVENT_MIMIC) return true;
+    }
+    return false;
+}
+
+// Applies edits to a built floor; skipped (opened, unused, a mimic, a missing circle) are listed.
+Json ApplyFloorEdits(CDungeonMap *map, const FloorEditRequest &request) {
+    Json applied = {{"chests", 0}, {"circles", 0}, {"skipped", Json::array()}};
+    for (const ChestEdit &edit : request.chests) {
+        TREASURE_BOX &box = map->boxes[edit.index];
+        if (box.used == 0 || box.closed == 0 || IsMimicBox(map, edit.index)) {
+            applied["skipped"].push_back({{"chest", edit.index}});
+            continue;
+        }
+        if (edit.item >= 0) {
+            box.item_no = edit.item;
+            RecordChronicleChestValue(map, edit.index, edit.item);
+        }
+        if (edit.large >= 0) {
+            box.kind = edit.large != 0 ? TREASURE_BOX_LARGE : TREASURE_BOX_SMALL;
+            for (auto &event : map->events) {
+                if (event.kind == DNG_EVENT_TREASURE_BOX && event.index == edit.index) {
+                    event.pos[2] = box.pos[2] + (box.kind == TREASURE_BOX_LARGE ? 10.0f : 8.0f);
+                }
+            }
+        }
+        if (box.kind != TREASURE_BOX_LARGE) box.trap_no = 0;
+        else if (edit.trap >= 0) box.trap_no = edit.trap;
+        applied["chests"] = applied["chests"].get<int>() + 1;
+    }
+    for (const CircleEdit &edit : request.circles) {
+        MAP_TRAP_CIRCLE &circle = map->trap_circle[edit.index];
+        if (circle.state == 0) {
+            applied["skipped"].push_back({{"circle", edit.index}});
+            continue;
+        }
+        circle.kind = edit.effect;
+        applied["circles"] = applied["circles"].get<int>() + 1;
+    }
+    return applied;
+}
+
+CDungeonMap *FloorMapOf(bool back) { return back ? &UraDungeonMap : &MainDungeonMap; }
+
+// Reads the common fields {back_floor?, now?}; false with the usage message in the result on a bad request.
+bool ReadFloorEditHead(const Json &request, const char *list_key, bool &back, bool &now, ApiCallResult &error) {
+    const std::string usage = std::string("expected {back_floor = false, now = false, ") + list_key + " = {...}}";
+    for (auto f = request.begin(); f != request.end(); ++f) {
+        if (f.key() != "back_floor" && f.key() != "now" && f.key() != list_key) { error = Invalid(usage); return false; }
+    }
+    if (!request.contains(list_key) || !request[list_key].is_array() || request[list_key].empty() || request[list_key].size() > DNG_BOX_MAX) {
+        error = Invalid(usage);
+        return false;
+    }
+    back = false;
+    now = false;
+    if (request.contains("back_floor")) { if (!request["back_floor"].is_boolean()) { error = Invalid(usage); return false; } back = request["back_floor"].get<bool>(); }
+    if (request.contains("now")) { if (!request["now"].is_boolean()) { error = Invalid(usage); return false; } now = request["now"].get<bool>(); }
+    return true;
+}
+
+ApiCallResult FinishFloorEdit(std::string_view owner, FloorEditRequest request, bool now) {
+    if (now) {
+        if (mode != GAME_MODE_DUNGEON || NowDngMap != FloorMapOf(request.side == 1)) return Failed("now = true needs the floor (or back floor) to be the one the player is on");
+        Json applied = ApplyFloorEdits(NowDngMap, request);
+        applied["now"] = true;
+        return {ApiCallStatus::Ok, std::move(applied), {}};
+    }
+    std::tie(request.dungeon, request.floor) = CurrentFloorTag();
+    g_floor_edit_requests.push_back(std::move(request));
+    g_floor_edit_requests.back().owner = std::string(owner);
+    return {ApiCallStatus::Ok, {{"queued", true}, {"applies", "once, when the floor's chests and circles are next laid down"}}, {}};
+}
+
+// dungeons.chests_set {back_floor?, now?, chests = {{index, item?, large?, trap?}}}
+ApiCallResult SetChests(std::string_view owner, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object()) return Invalid("expected {back_floor?, now?, chests = {{index, item?, large?, trap = 0..5?}}}");
+    bool back = false, now = false;
+    ApiCallResult error;
+    if (!ReadFloorEditHead(args[0], "chests", back, now, error)) return error;
+    FloorEditRequest request;
+    request.side = back ? 1 : 0;
+    std::set<int> seen;
+    for (const Json &entry : args[0]["chests"]) {
+        if (!entry.is_object()) return Invalid("each chest is {index, item?, large?, trap?}");
+        for (auto f = entry.begin(); f != entry.end(); ++f) {
+            if (f.key() != "index" && f.key() != "item" && f.key() != "large" && f.key() != "trap") return Invalid("a chest takes index, item, large and trap");
+        }
+        ChestEdit edit;
+        if (!ReadBoundedInt(entry, "index", 0, DNG_BOX_MAX - 1, edit.index) || !seen.insert(edit.index).second) {
+            return Invalid("index must be a chest number (dungeons.chests_get), each once");
+        }
+        if (entry.contains("item") && (!ReadBoundedInt(entry, "item", 0, ITEM_WEAPON_END - 1, edit.item) || !ValidChestItem(edit.item))) {
+            return Invalid("item must be a native attachment, consumable, key or weapon number");
+        }
+        if (entry.contains("large")) {
+            if (!entry["large"].is_boolean()) return Invalid("large must be true or false");
+            edit.large = entry["large"].get<bool>() ? 1 : 0;
+        }
+        if (entry.contains("trap") && !ReadBoundedInt(entry, "trap", 0, 5, edit.trap)) return Invalid("trap must be 0 (none) to 5 (the clown)");
+        request.chests.push_back(edit);
+    }
+    return FinishFloorEdit(owner, std::move(request), now);
+}
+
+// dungeons.circles_set {back_floor?, now?, circles = {{index = 0..2, effect = 0..9}}}
+ApiCallResult SetCircles(std::string_view owner, const Json &args) {
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object()) return Invalid("expected {back_floor?, now?, circles = {{index = 0-2, effect = 0-9}}}");
+    bool back = false, now = false;
+    ApiCallResult error;
+    if (!ReadFloorEditHead(args[0], "circles", back, now, error)) return error;
+    FloorEditRequest request;
+    request.side = back ? 1 : 0;
+    std::set<int> seen;
+    for (const Json &entry : args[0]["circles"]) {
+        if (!entry.is_object() || entry.size() != 2) return Invalid("each circle is {index, effect}");
+        CircleEdit edit;
+        if (!ReadBoundedInt(entry, "index", 0, 2, edit.index) || !seen.insert(edit.index).second ||
+            !ReadBoundedInt(entry, "effect", 0, TRAP_CIRCLE_COUNT - 1, edit.effect)) {
+            return Invalid("index is 0-2 (each once) and effect 0-9");
+        }
+        request.circles.push_back(edit);
+    }
+    return FinishFloorEdit(owner, std::move(request), now);
+}
+
+// dungeons.circles_get: the magic circles of the floor the player is on.
+ApiCallResult GetCircles(const Json &args) {
+    if (!NoArguments(args)) return Invalid("dungeons.circles_get takes no arguments");
+    if (!NowDngMap || mode != GAME_MODE_DUNGEON) return Failed("no dungeon floor is loaded");
+    Json circles = Json::array();
+    for (int i = 0; i < 3; ++i) {
+        const MAP_TRAP_CIRCLE &circle = NowDngMap->trap_circle[i];
+        if (circle.state == 0) continue;
+        circles.push_back({{"index", i}, {"effect", circle.kind}, {"used", circle.state == 2}, {"x", circle.pos[0]}, {"z", circle.pos[2]}});
+    }
+    return {ApiCallStatus::Ok, {{"back_floor", NowDngMap == &UraDungeonMap}, {"circles", circles}}, {}};
+}
+
+// dungeons.clown_rewards_set {big = id or {ids}, small = id or {ids}}: what the clown's two boxes hold. One id goes in
+// every slot of the box's list (the game offers one of the list's items); a list is drawn from. {} gives the game's back.
+std::string g_clown_owner;
+std::vector<int> g_clown_big, g_clown_small;
+bool ReadClownIds(const Json &value, std::vector<int> &out) {
+    out.clear();
+    if (value.is_number_integer()) {
+        const int id = value.get<int>();
+        if (!ValidChestItem(id)) return false;
+        out.push_back(id);
+        return true;
+    }
+    if (!value.is_array() || value.empty() || value.size() > 64) return false;
+    for (const Json &id : value) {
+        if (!id.is_number_integer() || !ValidChestItem(id.get<int>())) return false;
+        out.push_back(id.get<int>());
+    }
+    return true;
+}
+ApiCallResult SetClownRewards(std::string_view owner, const Json &args) {
+    const std::string usage = "expected {big = item or {items}, small = item or {items}} (native item numbers), or {}";
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object()) return Invalid(usage);
+    for (auto f = args[0].begin(); f != args[0].end(); ++f) {
+        if (f.key() != "big" && f.key() != "small") return Invalid(usage);
+    }
+    std::vector<int> big, small;
+    if ((args[0].contains("big") && !ReadClownIds(args[0]["big"], big)) || (args[0].contains("small") && !ReadClownIds(args[0]["small"], small))) {
+        return Invalid(usage);
+    }
+    if (!g_clown_owner.empty() && g_clown_owner != owner) return Failed("another mod already sets the clown's rewards");
+    if (args[0].empty()) {
+        g_clown_owner.clear();
+        g_clown_big.clear();
+        g_clown_small.clear();
+    } else {
+        g_clown_owner = std::string(owner);
+        g_clown_big = big;
+        g_clown_small = small;
+    }
+    return {ApiCallStatus::Ok, {{"big", g_clown_big.size()}, {"small", g_clown_small.size()}}, {}};
+}
+
+// ui.message_box {text, ms}: the dungeon's message window, as Dayuppy.DisplayMessage uses it; it replaces any message
+// showing. ^W ^Y ^B ^G ^O ^R switch the colour (white, yellow, blue, green, orange, red); a newline is a line.
+struct MessageBoxState { std::string owner, text; float remaining_ms = 0.0f; };
+constexpr float kMessageBoxDefaultFrameMs = 1000.0f / 60.0f; // a draw's length when the caller gives none
+MessageBoxState g_message_box;
+ApiCallResult OpenMessageBox(std::string_view owner, const Json &args) {
+    const std::string usage = "expected {text (1-400 bytes), ms = 100..60000}";
+    if (!args.is_array() || args.size() != 1 || !args[0].is_object() || !args[0].contains("text") || !args[0]["text"].is_string()) return Invalid(usage);
+    for (auto f = args[0].begin(); f != args[0].end(); ++f) {
+        if (f.key() != "text" && f.key() != "ms") return Invalid(usage);
+    }
+    const std::string &text = args[0]["text"].get_ref<const std::string &>();
+    int ms = 3000;
+    if (args[0].contains("ms") && !ReadBoundedInt(args[0], "ms", 100, 60000, ms)) return Invalid(usage);
+    if (text.empty() || text.size() > 400 ||
+        std::ranges::any_of(text, [](unsigned char c) { return (c < 0x20 && c != '\n') || c >= 0x7F; })) {
+        return Invalid(usage);
+    }
+    if (mode != GAME_MODE_DUNGEON) return Failed("ui.message_box needs a dungeon");
+    std::string coded;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == '^' && i + 1 < text.size()) {
+            const char *name = nullptr;
+            switch (text[i + 1]) {
+                case 'W': name = "{white}"; break;
+                case 'Y': name = "{yellow}"; break;
+                case 'B': name = "{cyan}"; break;
+                case 'G': name = "{green}"; break;
+                case 'O': name = "{gold}"; break;
+                case 'R': name = "{highlight}"; break;
+                default: break;
+            }
+            if (name != nullptr) { coded += name; ++i; continue; }
+        }
+        if (c == '{') coded += "{{";
+        else coded += c;
+    }
+    g_message_box = {std::string(owner), std::move(coded), static_cast<float>(ms)};
+    // the window is the game's: whatever it shows goes
+    DngMessMan.message = -1;
+    DngMessMan.timer = 0;
+    DngMessMan.steev_window = false;
+    return {ApiCallStatus::Ok, {{"frames", static_cast<int>(std::ceil(g_message_box.remaining_ms / kMessageBoxDefaultFrameMs - 0.001f))}}, {}};
+}
+
+// ui.message_box_close {}: takes this mod's message box down now (the dungeon's own message comes back).
+ApiCallResult CloseMessageBox(std::string_view owner, const Json &args) {
+    if (!args.is_array() || !args.empty()) return Invalid("ui.message_box_close takes no arguments");
+    const bool was_up = g_message_box.remaining_ms > 0.0f && g_message_box.owner == owner;
+    if (was_up) g_message_box = {};
+    return {ApiCallStatus::Ok, {{"closed", was_up}}, {}};
 }
 
 // The Proceed option's two lines: the owner's, else the back floor's warning.
@@ -12306,15 +13548,15 @@ ApiCallResult SetWeaponStats(const Json &args) {
         return Invalid("expected {id = weapon_id, character = optional character_id, slot = optional 0-10, attack?, endurance?, speed?, magic?, durability?, elem?, vs_monster?, flags?}");
     }
     const Json &selector = args[0];
-    static const std::array<std::string_view, 11> fields = {
-        "id", "character", "slot", "attack", "endurance", "speed", "magic", "durability", "elem", "vs_monster", "flags"};
+    static const std::array<std::string_view, 12> fields = {
+        "id", "character", "slot", "attack", "endurance", "speed", "magic", "durability", "elem", "vs_monster", "flags", "level"};
     for (auto field = selector.begin(); field != selector.end(); ++field) {
         if (std::find(fields.begin(), fields.end(), field.key()) == fields.end()) {
             return Invalid("unsupported weapon stat field '" + field.key() + "'");
         }
     }
-    const std::array<std::string_view, 8> stat_fields = {
-        "attack", "endurance", "speed", "magic", "durability", "elem", "vs_monster", "flags"};
+    const std::array<std::string_view, 9> stat_fields = {
+        "attack", "endurance", "speed", "magic", "durability", "elem", "vs_monster", "flags", "level"};
     if (std::none_of(stat_fields.begin(), stat_fields.end(), [&selector](std::string_view name) {
             return selector.contains(name);
         })) {
@@ -12367,8 +13609,12 @@ ApiCallResult SetWeaponStats(const Json &args) {
         }
     }
 
+    int next_level = target->level;
+    if (selector.contains("level") && !ReadBoundedInt(selector, "level", 1, 99, next_level)) {
+        return Invalid("level must be an integer from 1 to 99");
+    }
     Json previous = {{"attack", target->attack}, {"endurance", target->endurance}, {"speed", target->speed},
-                     {"magic", target->magic}, {"durability", target->durability},
+                     {"magic", target->magic}, {"durability", target->durability}, {"level", target->level},
                      {"flags", static_cast<std::uint16_t>(target->flags)}};
     previous["elem"] = Json::array();
     previous["vs_monster"] = Json::array();
@@ -12389,6 +13635,7 @@ ApiCallResult SetWeaponStats(const Json &args) {
     std::copy(next_elem.begin(), next_elem.end(), target->elem);
     std::copy(next_vs_monster.begin(), next_vs_monster.end(), target->vs_monster);
     target->flags = static_cast<s16>(static_cast<std::uint16_t>(next_flags));
+    target->level = static_cast<s16>(next_level);
 
     target->best_elem = -1;
     int best_element_value = 0;
@@ -12400,7 +13647,7 @@ ApiCallResult SetWeaponStats(const Json &args) {
         }
     }
     Json current = {{"attack", target->attack}, {"endurance", target->endurance}, {"speed", target->speed},
-                    {"magic", target->magic}, {"durability", target->durability},
+                    {"magic", target->magic}, {"durability", target->durability}, {"level", target->level},
                     {"durability_current", target->durability_f}, {"flags", static_cast<std::uint16_t>(target->flags)},
                     {"best_elem", target->best_elem}};
     current["elem"] = Json::array();
@@ -12410,7 +13657,8 @@ ApiCallResult SetWeaponStats(const Json &args) {
     const bool changed = previous["attack"] != current["attack"] || previous["endurance"] != current["endurance"] ||
         previous["speed"] != current["speed"] || previous["magic"] != current["magic"] ||
         previous["durability"] != current["durability"] || previous["elem"] != current["elem"] ||
-        previous["vs_monster"] != current["vs_monster"] || previous["flags"] != current["flags"];
+        previous["vs_monster"] != current["vs_monster"] || previous["flags"] != current["flags"] ||
+        previous["level"] != current["level"];
     return {ApiCallStatus::Ok,
             {{"id", WeaponStableId(item_no)}, {"native_item_no", item_no},
              {"character", kCharacterIds[character_id]}, {"slot", slot},
@@ -12420,11 +13668,34 @@ ApiCallResult SetWeaponStats(const Json &args) {
 
 void RestoreWeaponDefinitionsByOwner(std::string_view owner = {}) {
     for (auto it = g_weapon_definition_overrides.begin(); it != g_weapon_definition_overrides.end();) {
-        if (!owner.empty() && it->second.owner != owner) {
+        const bool holds = !owner.empty() && g_weapon_definition_layers.contains(it->first) &&
+            std::ranges::any_of(g_weapon_definition_layers[it->first], [owner](const auto &layer) { return layer.owner == owner; });
+        if (!owner.empty() && !holds) {
             ++it;
             continue;
         }
-        if (WEAPON_DATA *weapon = GetWeaponData(it->first); weapon != nullptr) *weapon = it->second.original;
+        const int item_no = it->first;
+        WEAPON_DATA *weapon = GetWeaponData(item_no);
+        std::vector<std::pair<int, const WEAPON_DATA *>> live;
+        if (owner.empty()) {
+            g_weapon_definition_layers.erase(item_no);
+        } else {
+            auto layers = g_weapon_definition_layers.find(item_no);
+            if (layers != g_weapon_definition_layers.end()) {
+                std::map<int, std::vector<ClaimLayer<WEAPON_DATA>>> one;
+                one[item_no] = std::move(layers->second);
+                g_weapon_definition_layers.erase(layers);
+                ReleaseLayers(one, owner, live);
+                if (!one.empty()) g_weapon_definition_layers[item_no] = std::move(one[item_no]);
+            }
+        }
+        if (const auto next = g_weapon_definition_layers.find(item_no); next != g_weapon_definition_layers.end()) {
+            if (weapon != nullptr) *weapon = next->second.back().value; // an earlier mod's definition comes back
+            it->second.owner = next->second.back().owner;
+            ++it;
+            continue;
+        }
+        if (weapon != nullptr) *weapon = it->second.original;
         it = g_weapon_definition_overrides.erase(it);
     }
 }
@@ -12455,8 +13726,10 @@ ApiCallResult SetWeaponDefinition(std::string_view owner, const Json &args) {
     if (selector.size() < 2) return Invalid("at least one native weapon definition field must be supplied");
 
     auto existing = g_weapon_definition_overrides.find(item_no);
-    if (existing != g_weapon_definition_overrides.end() && existing->second.owner != owner) {
-        return Failed("this native weapon definition is already overridden by another mod");
+    if (existing != g_weapon_definition_overrides.end() && existing->second.owner != owner &&
+        ModLoadRank(existing->second.owner) > ModLoadRank(owner)) {
+        return Failed("this native weapon definition is overridden by mod '" + existing->second.owner +
+                      "', which loads later and wins");
     }
     WEAPON_DATA next = *weapon;
     const std::array<std::pair<const char *, s16 *>, 11> scalar_fields = {{
@@ -12513,6 +13786,12 @@ ApiCallResult SetWeaponDefinition(std::string_view owner, const Json &args) {
     if (existing == g_weapon_definition_overrides.end()) {
         existing = g_weapon_definition_overrides.emplace(item_no, ChronicleWeaponDefinitionOverride{std::string(owner), *weapon}).first;
     }
+    std::string holder;
+    ClaimLayer<WEAPON_DATA> *layer = ClaimLayerFor(g_weapon_definition_layers, item_no, owner, next,
+                                                    "native weapon definition " + std::to_string(item_no), holder);
+    if (layer == nullptr) return Failed("this native weapon definition is overridden by mod '" + holder + "', which loads later and wins");
+    layer->value = next;
+    existing->second.owner = std::string(owner);
     *weapon = next;
     return {ApiCallStatus::Ok, { {"item_no", item_no}, {"changed", true}, {"owner", std::string(owner)} }, {}};
 }
@@ -12818,11 +14097,36 @@ void EnsureChronicleShopBackup(int shop_no) {
 
 bool ClaimChronicleShopList(int shop_no, std::string_view owner) {
     const auto found = g_shop_list_owners.find(shop_no);
-    if (found != g_shop_list_owners.end() && found->second != owner) return false;
+    if (found != g_shop_list_owners.end() && found->second != owner && ModLoadRank(found->second) > ModLoadRank(owner)) {
+        return false; // a mod later in load order holds it
+    }
     EnsureChronicleShopBackup(shop_no);
     if (!g_original_shop_lists.contains(shop_no)) return false;
+    std::array<s16, 20> current{};
+    if (const s16 *list = GetItemShopList(shop_no); list != nullptr) std::copy(list, list + 20, current.begin());
+    std::string holder;
+    if (ClaimLayerFor(g_shop_list_layers, shop_no, owner, current, "native shop list " + std::to_string(shop_no), holder) == nullptr) {
+        return false;
+    }
     g_shop_list_owners[shop_no] = std::string(owner);
     return true;
+}
+
+std::string ShopListRefusal(int shop_no) {
+    const auto holder = g_shop_list_owners.find(shop_no);
+    return "this native shop list is held by mod '" + (holder == g_shop_list_owners.end() ? std::string("?") : holder->second) +
+           "', which loads later and wins";
+}
+
+// Remembers what `owner` made of a shop's list (the list it set, or the live list after a removal).
+void StoreShopListLayer(int shop_no, std::string_view owner, const std::array<s16, 20> *set = nullptr) {
+    const auto stack = g_shop_list_layers.find(shop_no);
+    if (stack == g_shop_list_layers.end() || stack->second.empty() || stack->second.back().owner != owner) return;
+    if (set != nullptr) {
+        stack->second.back().value = *set;
+    } else if (const s16 *list = GetItemShopList(shop_no); list != nullptr) {
+        std::copy(list, list + 20, stack->second.back().value.begin());
+    }
 }
 
 // Puts the goods mods added that a shop's list lacks at its end, while there is room.
@@ -12885,13 +14189,34 @@ void RestoreShopOverridesByOwner(std::string_view owner) {
             DropShopBackupIfUnused(shop_no);
         }
     }
-    for (auto it = g_shop_list_owners.begin(); it != g_shop_list_owners.end();) {
-        if (it->second != owner) { ++it; continue; }
-        const int shop_no = it->first;
-        RestoreShopListFromBackup(shop_no);
-        it = g_shop_list_owners.erase(it);
-        AppendShopAdditions(shop_no);
-        DropShopBackupIfUnused(shop_no);
+    {
+        std::vector<std::pair<int, const std::array<s16, 20> *>> live_list;
+        ReleaseLayers(g_shop_list_layers, owner, live_list); // once for every shop
+        std::map<int, const std::array<s16, 20> *> live(live_list.begin(), live_list.end());
+        for (auto it = g_shop_list_owners.begin(); it != g_shop_list_owners.end();) {
+            const int shop_no = it->first;
+            if (const auto next = live.find(shop_no); next != live.end()) { // an earlier mod's list comes back
+                if (s16 *list = GetItemShopList(shop_no); list != nullptr) std::copy(next->second->begin(), next->second->end(), list);
+                it->second = g_shop_list_layers[shop_no].back().owner;
+                AppendShopAdditions(shop_no);
+                ++it;
+                continue;
+            }
+            if (it->second != owner) { ++it; continue; } // a layer below the live one went; the live list stays
+            RestoreShopListFromBackup(shop_no);
+            it = g_shop_list_owners.erase(it);
+            AppendShopAdditions(shop_no);
+            DropShopBackupIfUnused(shop_no);
+        }
+    }
+    {
+        std::vector<std::pair<int, const ITEM_MONEY_ENTRY *>> live;
+        const std::vector<int> changed = ReleaseLayers(g_shop_price_layers, owner, live);
+        for (const auto &[price_idx, value] : live) { // an earlier mod's price comes back
+            if (price_idx >= 0 && price_idx < static_cast<int>(std::size(PriceList))) PriceList[price_idx] = *value;
+            g_shop_price_owners[price_idx] = g_shop_price_layers[price_idx].back().owner;
+        }
+        (void)changed;
     }
     for (auto it = g_shop_price_owners.begin(); it != g_shop_price_owners.end();) {
         if (it->second != owner) { ++it; continue; }
@@ -13041,11 +14366,12 @@ ApiCallResult RemoveShopItem(std::string_view owner, const Json &args) {
                  {"item_no", item_no}, {"removed", true}, {"changed", true}},
                 {}};
     }
-    if (!ClaimChronicleShopList(shop_no, owner)) return Failed("this native shop list is already owned by another mod");
+    if (!ClaimChronicleShopList(shop_no, owner)) return Failed(ShopListRefusal(shop_no));
     for (int index = found_slot; index < 19; ++index) {
         list[index] = list[index + 1];
     }
     list[19] = -1;
+    StoreShopListLayer(shop_no, owner);
     return {ApiCallStatus::Ok,
             {{"id", "chronicle:shop:" + std::to_string(shop_no)}, {"shop_no", shop_no},
              {"item_no", item_no}, {"removed", true}, {"changed", true}},
@@ -13072,8 +14398,9 @@ ApiCallResult SetShopItems(std::string_view owner, const Json &args) {
     s16 *list = GetItemShopList(shop_no);
     if (list == nullptr) return Failed("native shop goods list is unavailable");
     const bool changed = !std::equal(next.begin(), next.end(), list);
-    if (!ClaimChronicleShopList(shop_no, owner)) return Failed("this native shop list is already owned by another mod");
+    if (!ClaimChronicleShopList(shop_no, owner)) return Failed(ShopListRefusal(shop_no));
     std::copy(next.begin(), next.end(), list);
+    StoreShopListLayer(shop_no, owner, &next);
     AppendShopAdditions(shop_no);
     return {ApiCallStatus::Ok,
             {{"id", "chronicle:shop:" + std::to_string(shop_no)}, {"shop_no", shop_no},
@@ -13084,7 +14411,7 @@ ApiCallResult SetShopPrice(std::string_view owner, const Json &args) {
     if (!args.is_array() || args.size() != 1 || !args[0].is_object() ||
         !args[0].contains("item_id") ||
         (!args[0].contains("buy_price") && !args[0].contains("sell_price"))) {
-        return Invalid("expected {item_id, buy_price = optional 0..32767, sell_price = optional 0..32767}");
+        return Invalid("expected {item_id, buy_price = optional 0..65535, sell_price = optional 0..65535}");
     }
     int item_no = -1;
     if (!ReadShopItemOrWeaponNo(args[0]["item_id"], item_no)) {
@@ -13093,23 +14420,29 @@ ApiCallResult SetShopPrice(std::string_view owner, const Json &args) {
     const int price_idx = item_no - ITEM_ATTACH_START;
     if (price_idx < 0 || price_idx >= static_cast<int>(std::size(PriceList))) return Invalid("item_id is outside Chronicle's price list");
     const auto price_owner = g_shop_price_owners.find(price_idx);
-    if (price_owner != g_shop_price_owners.end() && price_owner->second != owner) {
-        return Failed("this native item price is already owned by another mod");
+    if (price_owner != g_shop_price_owners.end() && price_owner->second != owner &&
+        ModLoadRank(price_owner->second) > ModLoadRank(owner)) {
+        return Failed("this native item price is set by mod '" + price_owner->second + "', which loads later and wins");
     }
-    int buy_price = PriceList[price_idx].buy_price;
-    int sell_price = PriceList[price_idx].sell_price;
-    if (args[0].contains("buy_price") && !ReadBoundedInt(args[0], "buy_price", 0, 32767, buy_price)) {
-        return Invalid("buy_price must be an integer from 0 to 32767");
+    int buy_price = static_cast<std::uint16_t>(PriceList[price_idx].buy_price);
+    int sell_price = static_cast<std::uint16_t>(PriceList[price_idx].sell_price);
+    if (args[0].contains("buy_price") && !ReadBoundedInt(args[0], "buy_price", 0, 65535, buy_price)) {
+        return Invalid("buy_price must be an integer from 0 to 65535");
     }
-    if (args[0].contains("sell_price") && !ReadBoundedInt(args[0], "sell_price", 0, 32767, sell_price)) {
-        return Invalid("sell_price must be an integer from 0 to 32767");
+    if (args[0].contains("sell_price") && !ReadBoundedInt(args[0], "sell_price", 0, 65535, sell_price)) {
+        return Invalid("sell_price must be an integer from 0 to 65535");
     }
     if (!g_original_shop_prices.contains(price_idx)) {
         g_original_shop_prices.emplace(price_idx, PriceList[price_idx]);
     }
+    std::string holder;
+    ClaimLayer<ITEM_MONEY_ENTRY> *layer = ClaimLayerFor(g_shop_price_layers, price_idx, owner, PriceList[price_idx],
+                                                         "the price of item " + std::to_string(item_no), holder);
+    if (layer == nullptr) return Failed("this native item price is set by mod '" + holder + "', which loads later and wins");
     g_shop_price_owners[price_idx] = std::string(owner);
     PriceList[price_idx].buy_price = static_cast<s16>(buy_price);
     PriceList[price_idx].sell_price = static_cast<s16>(sell_price);
+    layer->value = PriceList[price_idx];
     return {ApiCallStatus::Ok,
             {{"item_no", item_no}, {"buy_price", buy_price}, {"sell_price", sell_price}, {"changed", true}},
             {}};
@@ -13477,6 +14810,17 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
     if (operation.path == "animations.play") return PlayAnimation(mod_id, args);
     if (operation.path == "animations.stop") return StopAnimation(mod_id, args);
     if (operation.path == "characters.register") return RegisterCharacter(mod_id, args);
+    if (operation.path == "characters.villager_chat") return VillagerChat(mod_id, args);
+    if (operation.path == "characters.talk_override") return TalkOverrideSet(mod_id, args);
+    if (operation.path == "characters.talk_option_add") return TalkOptionAdd(mod_id, args);
+    if (operation.path == "party.town_menu_rule_set") return TownMenuRuleSet(mod_id, args);
+    if (operation.path == "party.town_ally_rules_set") return TownAllyRulesSet(mod_id, args);
+    if (operation.path == "world.clock_areas_set") return ClockAreasSet(mod_id, args);
+    if (operation.path == "fishing.points_add") return FishingPointsAdd(args);
+    if (operation.path == "fishing.weights_set" || operation.path == "fishing.points_multiplier_set") return FishingWeightsSet(mod_id, args);
+    if (operation.path == "fishing.bite_distance_set") return FishingBiteDistanceSet(mod_id, args);
+    if (operation.path == "world.town_bgm_silent_end_set") return TownBgmSilentEndSet(mod_id, args);
+    if (operation.path == "fishing.visible_set") return FishingVisibleSet(mod_id, args);
     if (operation.path == "characters.register_playable") return RegisterPlayable(mod_id, args);
     if (operation.path == "models.register") return RegisterModel(mod_id, args);
     if (operation.path == "models.unregister") return UnregisterModel(mod_id, args);
@@ -13535,6 +14879,24 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
     if (operation.path == "dungeons.set_backrooms") return SetBackrooms(mod_id, args);
     if (operation.path == "dungeons.set_story_exits") return SetStoryExits(mod_id, args);
     if (operation.path == "dungeons.set_floor_select") return SetFloorSelect(mod_id, args);
+    if (operation.path == "game.return_to_title") return ReturnToTitle(args);
+    if (operation.path == "dungeons.leave") return LeaveDungeon(args);
+    if (operation.path == "dungeons.limit_zone_set") return LimitZone(args, true);
+    if (operation.path == "dungeons.limit_zone_get") return LimitZone(args, false);
+    if (operation.path == "input.pad_get") return GetPadWord(args);
+    if (operation.path == "dungeons.deepest_floor_set") return SetDeepestFloor(args);
+    if (operation.path == "dungeons.fountain_heal_set") return SetFountainHeal(mod_id, args);
+    if (operation.path == "dungeons.bone_door_rule_set") return SetBoneDoorRule(mod_id, args);
+    if (operation.path == "dungeons.battle_bgm_rule_set") return SetBattleBgmRule(mod_id, args);
+    if (operation.path == "dungeons.funds_circle_multiplier_set") return SetCircleFunds(mod_id, args);
+    if (operation.path == "effects.damage_number") return DamageNumber(args);
+    if (operation.path == "combat.orb_damage_set") return SetOrbDamage(args);
+    if (operation.path == "dungeons.chests_set") return SetChests(mod_id, args);
+    if (operation.path == "dungeons.circles_set") return SetCircles(mod_id, args);
+    if (operation.path == "dungeons.circles_get") return GetCircles(args);
+    if (operation.path == "dungeons.clown_rewards_set") return SetClownRewards(mod_id, args);
+    if (operation.path == "ui.message_box") return OpenMessageBox(mod_id, args);
+    if (operation.path == "ui.message_box_close") return CloseMessageBox(mod_id, args);
     if (operation.path == "dungeons.set_quick_passage") return SetQuickPassage(mod_id, args);
     if (operation.path == "world.set_roads") return SetRoads(mod_id, args);
     if (operation.path == "dungeons.play_event") return PlayEvent(mod_id, args);
@@ -13987,6 +15349,7 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
     if (operation.path == "player.set") return SetPlayer(args);
     if (operation.path == "player.thirst_get") return GetThirst(args);
     if (operation.path == "player.thirst_set") return SetThirst(args);
+    if (const std::optional<ApiCallResult> engine_op = EngineOpsCall(mod_id, operation, args)) return *engine_op; // E1/E2/E5/E6/E12/E15/E22/E23
     if (operation.path == "player.tuning_set") return SetPlayerTuning(mod_id, args);
     if (operation.path == "player.tuning_clear") return ClearPlayerTuning(mod_id, args);
     if (operation.path == "player.invincible") return SetPlayerInvincible(args);
@@ -14213,18 +15576,23 @@ ApiCallResult Call(std::string_view mod_id, const std::filesystem::path &save_ro
         CDngStatusData *status = CurrentStatus();
         if (status == nullptr) return Failed("the game has no active save inventory");
         std::vector<int> seen;
+        std::map<int, int> first_slot; // the bag slot (0-based) of an item's first occurrence; absent when only a quick slot holds it
         const auto note = [&seen](int item_no) {
             if (item_no >= ITEM_DUNGEON_START && item_no < ITEM_WEAPON_START && std::ranges::find(seen, item_no) == seen.end()) seen.push_back(item_no);
         };
         const int capacity = std::clamp<int>(status->item_pack.num, 0, 103);
-        for (int index = 0; index < capacity; ++index) note(status->item_pack.item[index]);
+        for (int index = 0; index < capacity; ++index) {
+            note(status->item_pack.item[index]);
+            first_slot.emplace(status->item_pack.item[index], index);
+        }
         for (int index = 0; index < 3; ++index) note(status->item_pack.quick_item_slot[index]);
         Json items = Json::array();
         for (const int item_no : seen) {
             const int count = GetNowItemNum(static_cast<short>(item_no), &status->item_pack);
             if (count <= 0) continue;
+            const auto slot = first_slot.find(item_no);
             items.push_back({{"id", ItemStableId(item_no)}, {"item_no", item_no}, {"count", count},
-                             {"name", OwnedItemName(item_no)}});
+                             {"name", OwnedItemName(item_no)}, {"first_slot", slot == first_slot.end() ? Json(nullptr) : Json(slot->second)}});
         }
         return {ApiCallStatus::Ok, {{"items", std::move(items)}}, {}};
     }
@@ -14330,7 +15698,11 @@ void ChronicleTownLoaded(int map_no) {
     if (map_no >= 0 && map_no < TOWN_COUNT) g_town_save_held[map_no] = false;
 }
 
+int g_town_last_map = -1; // the map the town character was last loaded for (reset with the session)
 void LoadChronicleTownCharacter() {
+    // party.town_menu_rule_set reset_on_map_change: each map loaded starts with Toan walking, as Enhanced does.
+    if (g_town_menu_rule.allow && g_town_menu_rule.reset_on_map_change && g_town_last_map != MapNo) g_town_character = CHARA_TOAN;
+    g_town_last_map = MapNo;
     if (!TownCharacterAvailable(g_town_character)) g_town_character = CHARA_TOAN;
     static const char *const packs[6] = {
         "chara/c01d.chr", "dun/mainchara/c04b.chr", "dun/mainchara/c06b.chr",
@@ -14344,7 +15716,7 @@ void LoadChronicleTownCharacter() {
 
 void ApplyChronicleTownPartySwitch() {
     if (!g_town_character_reload || mode != GAME_MODE_EDIT || GameMode != ED_MODE_WALK ||
-        MapNo < 0 || MapNo >= TOWN_COUNT || Chara == nullptr || pEditGround == nullptr) return;
+        MapNo < 0 || MapNo >= DUNGEON_MAP_BASE || Chara == nullptr || pEditGround == nullptr) return;
     if (!TownCharacterAvailable(g_town_character)) g_town_character = CHARA_TOAN;
     float position[4] = {}, rotation[4] = {};
     Chara->GetPosition(position);
@@ -15110,14 +16482,38 @@ float ApplyChroniclePlayerDamageFormula(float damage, int character_id, int weap
 }
 void ChroniclePrepareFloorGeneration(bool back_floor) {
     if (!SharedRuntime().Running() || !UserStatus) return;
+    // A floor is about to be built: edits queued for another floor are stale (the dungeon was left, or the floor
+    // changed). Those queued outside a floor belong to this one.
+    const int dungeon = selectMapNo, floor = UserStatus->cur_floor;
+    const auto stamp_and_drop = [dungeon, floor] {
+        std::erase_if(g_floor_edit_requests, [&](const FloorEditRequest &request) {
+            return request.dungeon >= 0 && (request.dungeon != dungeon || request.floor != floor);
+        });
+        for (FloorEditRequest &request : g_floor_edit_requests) {
+            if (request.dungeon < 0) { request.dungeon = dungeon; request.floor = floor; }
+        }
+    };
+    stamp_and_drop();
     SharedRuntime().Publish("game.dungeon.generating", {{"dungeon_id", selectMapNo}, {"floor_id", UserStatus->cur_floor}, {"back_floor", back_floor},
                                                         {"prebuild", ChronicleDungeonPrebuilding()}});
+    stamp_and_drop(); // what the handlers queued on this event
 }
 // The floor is built (once, after any rebuilds of a floor that couldn't be crossed): the seed it came from, which
 // dungeons.set_seed takes to build it again.
 void ChronicleFloorEventsBuilt(CDungeonMap *map) {
     if (!map) return;
     const int side = map == &UraDungeonMap ? 1 : 0;
+    // MoonFactory: dungeons.chests_set, dungeons.circles_set
+    if (!g_floor_edit_requests.empty()) {
+        std::vector<FloorEditRequest> held;
+        const auto [dungeon, floor] = UserStatus ? std::pair<int, int>{selectMapNo, UserStatus->cur_floor} : std::pair<int, int>{-1, -1};
+        for (FloorEditRequest &request : g_floor_edit_requests) {
+            if (request.dungeon >= 0 && dungeon >= 0 && (request.dungeon != dungeon || request.floor != floor)) continue; // for another floor: dropped
+            if (request.side == side) ApplyFloorEdits(map, request);
+            else held.push_back(std::move(request));
+        }
+        g_floor_edit_requests = std::move(held);
+    }
     if (!g_opened_chests_set[side]) return;
     g_opened_chests_set[side] = false;
     for (const int chest : g_opened_chests[side]) {
@@ -15191,6 +16587,11 @@ const ChroniclePlayerTuning &ChroniclePlayerTuningGet() { return g_player_tuning
 void ClearChroniclePlayerTuning(std::string_view owner) {
     std::erase_if(g_player_tuning_requests, [owner](const auto &entry) { return entry.first == owner; });
     RefreshPlayerTuning();
+}
+
+void SetChronicleModLoadOrderForTests(std::vector<std::string> order) {
+    g_test_load_order_set = !order.empty();
+    g_test_load_order = std::move(order);
 }
 
 void ResetChroniclePlayerTuningForTests() {
@@ -16095,14 +17496,17 @@ void ChronicleShortcutDoorsTick() {
     }
     DNG_SHORTCUT_DOOR &door = DngShortcutDoorTable[near];
     auto *status = static_cast<CDngStatusData *>(UserStatus);
-    if (GetNowItemNum(static_cast<short>(door.key_item), &status->item_pack) > 0) {
-        DeleteItemAfterUseItem(static_cast<short>(door.key_item), &status->item_pack);
+    const bool has_key = GetNowItemNum(static_cast<short>(door.key_item), &status->item_pack) > 0;
+    // MoonFactory: dungeons.bone_door_rule_set square: the Square button opens the door without its key
+    const bool by_square = !has_key && !g_bone_door_owner.empty() && GamePad.Down(PAD_SQUARE) != 0;
+    if (has_key || by_square) {
+        if (has_key) DeleteItemAfterUseItem(static_cast<short>(door.key_item), &status->item_pack);
         door.locked = 0;
         MAP_CELL &cell = NowDngMap->cells[door.x + door.y * DNG_GRID];
         cell.parts_no = door.open_part;
         cell.direction = door.open_direction;
         SndSePlay(SE_ITEM_GET, -1, 0);
-        SharedRuntime().QueueEvent("game.dungeon.door_opened", {{"key", ItemStableId(door.key_item)}, {"x", door.x}, {"y", door.y},
+        SharedRuntime().QueueEvent("game.dungeon.door_opened", {{"key", ItemStableId(door.key_item)}, {"kind", by_square ? "bone" : "key"}, {"x", door.x}, {"y", door.y},
                                                                 {"frame", SharedRuntime().Frame()}});
         told = -1;
     } else if (told != near) {
@@ -16544,6 +17948,86 @@ bool ChronicleBackroomEntranceAsk() {
 
 // A fixed floor's gate (its gatekey marker), pressed at: the story-exit owner's question instead of the lock.
 bool ChronicleFloorSelectOff() { return !g_floor_select_owner.empty(); }
+
+// MoonFactory: dungeons.fountain_heal_set, dungeons.bone_door_rule_set, dungeons.funds_circle_multiplier_set
+bool  ChronicleFountainHealOff() { return !g_fountain_owner.empty(); }
+bool  ChronicleFountainThirstOff() { return !g_fountain_owner.empty() && !g_fountain_thirst; }
+bool  ChronicleBoneDoorSquare() { return !g_bone_door_owner.empty(); }
+// One switch for PNACH 0x1AFFCC: dungeons.battle_bgm_rule_set and audio.se_mute_set group battle_bgm both skip the whole
+// battle crossfade (music and ambience).
+bool  ChronicleBattleBgmCrossfadeSkip() { return !g_battle_bgm_rule_owner.empty() || ChronicleBattleBgmOff(); }
+float ChronicleCircleFundsUp() { return ChronicleFundsCircleBonus(1.2f); }
+float ChronicleCircleFundsDown() { return g_circle_funds_down; }
+
+// MoonFactory: dungeons.clown_rewards_set (GetPieroItem: item0 is the big box's, item1 the small box's)
+void ChronicleClownRewards(int *big, int *small) {
+    if (g_clown_owner.empty()) return;
+    if (!g_clown_big.empty()) *big = g_clown_big[g_clown_big.size() == 1 ? 0 : static_cast<std::size_t>(rand()) % g_clown_big.size()];
+    if (!g_clown_small.empty()) *small = g_clown_small[g_clown_small.size() == 1 ? 0 : static_cast<std::size_t>(rand()) % g_clown_small.size()];
+}
+// game.dungeon.clown: the clown's chest trap (trap 5) went off.
+void ChronicleClownAppeared(CDungeonMap *map) {
+    if (!SharedRuntime().Running()) return;
+    SharedRuntime().QueueEvent("game.dungeon.clown", {{"back_floor", map == &UraDungeonMap}, {"large", true}, {"frame", SharedRuntime().Frame()}});
+}
+// game.dungeon.left_by_escape: the Escape menu's Leave Dungeon (via "menu", or "item" when the Escape Powder pays).
+void ChronicleLeftByEscape(const char *via) {
+    if (!SharedRuntime().Running() || !UserStatus) return;
+    SharedRuntime().QueueEvent("game.dungeon.left_by_escape", {{"via", via}, {"dungeon_id", selectMapNo}, {"floor_id", UserStatus->cur_floor},
+                                                              {"frame", SharedRuntime().Frame()}});
+}
+// game.player.charge: a charge reached a flash (Toan's two levels, Ruby's, Ungaga's full one).
+// The charge was let go: the orbs it fired (Ruby's, by their slot in the orb pool) are named so a mod can bind damage to them.
+void ChroniclePlayerChargeRelease(int level) {
+    if (!SharedRuntime().Running() || !UserStatus || UserStatus->cur_chara < 0 || UserStatus->cur_chara >= CharaCount()) return;
+    Json orbs = Json::array();
+    if (NowMainEffect != nullptr && UserStatus->cur_chara == CHARA_RUBY) {
+        for (int i = 0; i < NowMainEffect->slot_count && i < 8; ++i) {
+            if (NowMainEffect->active[i] != 0 && NowMainEffect->user_id[i] == CHARA_RUBY) orbs.push_back(i);
+        }
+    }
+    SharedRuntime().QueueEvent("game.player.charge", {{"character", CharaIdName(UserStatus->cur_chara)}, {"level", level}, {"flash", false},
+                                                       {"released", true}, {"orb_ids", std::move(orbs)}, {"frame", SharedRuntime().Frame()}});
+}
+void ChroniclePlayerChargeFlash(int level) {
+    if (!SharedRuntime().Running() || !UserStatus || UserStatus->cur_chara < 0 || UserStatus->cur_chara >= CharaCount()) return;
+    SharedRuntime().QueueEvent("game.player.charge", {{"character", CharaIdName(UserStatus->cur_chara)}, {"level", level}, {"flash", true},
+                                                       {"frame", SharedRuntime().Frame()}});
+}
+// ui.message_box: the text on screen (false when none), and one frame of it drawn.
+bool ChronicleMessageBoxUp() { return g_message_box.remaining_ms > 0.0f; }
+bool ChronicleMessageBoxText(std::string &text) {
+    if (g_message_box.remaining_ms <= 0.0f) return false;
+    text = g_message_box.text;
+    return true;
+}
+void ChronicleMessageBoxShown(float frame_ms) {
+    if (g_message_box.remaining_ms <= 0.0f) return;
+    if (!(frame_ms > 0.0f)) frame_ms = kMessageBoxDefaultFrameMs;
+    g_message_box.remaining_ms -= std::min(frame_ms, 250.0f);
+    if (g_message_box.remaining_ms <= 0.5f) g_message_box = {}; // within half a millisecond of the end
+}
+
+// Per-session state that must not outlive the session: called when the player quits to the title and when a save is
+// loaded (the mod starts its own session from game.save.loaded).
+void ChronicleSessionReset() {
+    g_floor_edit_requests.clear();
+    g_message_box = {};
+    g_talk_now = {};
+    g_talk_context = {};
+    g_town_last_map = -1;
+    g_clock_stopped_map = -1;
+    ChronicleWeaponRuntimeReset();
+}
+
+int ChronicleModLoadRank(std::string_view owner) { return ModLoadRank(owner); }
+
+// MoonFactory: game.return_to_title
+bool ChronicleTakeReturnToTitle() {
+    const bool pending = g_return_to_title_pending;
+    g_return_to_title_pending = false;
+    return pending;
+}
 
 bool ChronicleQuickPassage() { return !g_quick_passage_owner.empty(); }
 
@@ -17174,7 +18658,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
                              "georama.atla_list", "georama.atla_collect", "georama.atla_spawn", "georama.satisfaction_get",
                              "locations.list", "locations.get", "locations.register",
                              "georama.request_set", "dungeons.list", "dungeons.get", "dungeons.register", "dungeons.set_layout", "dungeons.set_seed", "dungeons.set_opened_chests", "dungeons.chests_get", "dungeons.set_zones", "dungeons.zones_get", "dungeons.set_exits", "dungeons.warp", "dungeons.drop_gilda", "dungeons.enter_floor", "dungeons.set_arrival", "dungeons.set_exit_room", "dungeons.set_population", "dungeons.set_enemy_survival",
-                             "dungeons.floor_rules_get", "dungeons.floor_rules_set", "dungeons.floor_redirect", "dungeons.set_shortcuts", "dungeons.shortcuts_get", "dungeons.set_weapon_drops", "dungeons.chest_weapons_add", "dungeons.chest_weapons_clear", "dungeons.set_backrooms", "dungeons.set_story_exits", "dungeons.set_floor_select", "dungeons.set_quick_passage", "world.set_roads", "dungeons.play_event", "dungeons.set_npc_marks", "dungeons.set_npc_models", "dungeons.set_warden_room", "dungeons.set_character_blocks", "weapons.style_set", "weapons.style_clear", "effects.burst", "entities.tint", "entities.knockback", "dungeons.warden_room_get", "dungeons.warden_room_release", "dungeons.room_seal", "dungeons.room_release", "dungeons.zone_gate_open", "dungeons.set_rest_room", "dungeons.rest_room_get", "ui.choice_open", "ui.choice_close", "ui.map_open", "ui.map_close", "ui.sky_open", "ui.sky_close", "dungeons.map_snapshot", "dungeons.set_seen", "dungeons.set_waypoint", "ui.boss_card", "world.dungeon_npc_set", "world.dungeon_npc_clear", "world.ghost_get", "world.ghost_play", "ui.run_menu_set", "ui.run_menu_clear", "ui.run_menu_open", "ui.run_menu_close", "dungeons.loot_get", "dungeons.loot_override",
+                             "dungeons.floor_rules_get", "dungeons.floor_rules_set", "dungeons.floor_redirect", "dungeons.set_shortcuts", "dungeons.shortcuts_get", "dungeons.set_weapon_drops", "dungeons.chest_weapons_add", "dungeons.chest_weapons_clear", "dungeons.set_backrooms", "dungeons.set_story_exits", "dungeons.set_floor_select", "game.return_to_title", "dungeons.leave", "dungeons.limit_zone_set", "dungeons.limit_zone_get", "input.pad_get", "dungeons.deepest_floor_set", "dungeons.fountain_heal_set", "dungeons.bone_door_rule_set", "dungeons.battle_bgm_rule_set", "dungeons.funds_circle_multiplier_set", "effects.damage_number", "combat.orb_damage_set", "dungeons.chests_set", "dungeons.circles_set", "dungeons.circles_get", "dungeons.clown_rewards_set", "ui.message_box", "ui.message_box_close", "dungeons.set_quick_passage", "world.set_roads", "dungeons.play_event", "dungeons.set_npc_marks", "dungeons.set_npc_models", "dungeons.set_warden_room", "dungeons.set_character_blocks", "weapons.style_set", "weapons.style_clear", "effects.burst", "entities.tint", "entities.knockback", "dungeons.warden_room_get", "dungeons.warden_room_release", "dungeons.room_seal", "dungeons.room_release", "dungeons.zone_gate_open", "dungeons.set_rest_room", "dungeons.rest_room_get", "ui.choice_open", "ui.choice_close", "ui.map_open", "ui.map_close", "ui.sky_open", "ui.sky_close", "dungeons.map_snapshot", "dungeons.set_seen", "dungeons.set_waypoint", "ui.boss_card", "world.dungeon_npc_set", "world.dungeon_npc_clear", "world.ghost_get", "world.ghost_play", "ui.run_menu_set", "ui.run_menu_clear", "ui.run_menu_open", "ui.run_menu_close", "dungeons.loot_get", "dungeons.loot_override",
                              "dungeons.back_floor_get", "dungeons.back_floor_enter",
                              "world.register_dungeon",
                              "weapons.list", "weapons.get", "weapons.give", "weapons.register", "weapons.equip", "weapons.remove", "weapons.upgrade",
@@ -17249,6 +18733,11 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
                              "georama.town_export", "georama.town_import", "world.enter_map"}) {
         config.api_capabilities.push_back({path, true, {}});
     }
+    for (const char *path : {"characters.villager_chat", "characters.talk_override", "characters.talk_option_add", "party.town_menu_rule_set",
+                             "party.town_ally_rules_set", "world.clock_areas_set", "fishing.points_add", "fishing.weights_set",
+                             "fishing.visible_set", "fishing.points_multiplier_set", "fishing.bite_distance_set", "world.town_bgm_silent_end_set"}) {
+        config.api_capabilities.push_back({path, true, {}});
+    }
     config.api_resource_override_removal_guard = ChronicleModelOverrideRemovalGuard;
     SetRetailAudio({[](int se_no, int volume) { SndSePlay(se_no, volume, 0); },
                     [](int set_no, int track_no) {
@@ -17258,6 +18747,7 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
                         return true;
                     },
                     [] { SndBgmStop(); }});
+    for (const std::string_view path : EngineOpsPaths()) config.api_capabilities.push_back({std::string(path), true, {}});
     for (const char *path : {"audio.se_play", "audio.bgm_play", "audio.bgm_stop"}) {
         config.api_capabilities.push_back({path, true, {}});
     }
@@ -17276,7 +18766,9 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
         RefreshChronicleWheelMode();
         UnloadChronicleAnimations(mod_id);
         UnloadModText(mod_id);
+        EngineOpsOwnerUnloaded(mod_id);
         UnloadModNpcs(mod_id);
+        UnloadTownOps(mod_id);
         g_combat_damage_formulas.RemoveOwner(mod_id);
         g_player_damage_formulas.RemoveOwner(mod_id);
         RestoreWeaponDefinitionsByOwner(mod_id);
@@ -17313,6 +18805,24 @@ void ConfigureChronicleApi(RuntimeConfig &config) {
         if (g_backroom_owner == mod_id) g_backroom_owner.clear();
         if (g_story_exit_owner == mod_id) g_story_exit_owner.clear();
         if (g_floor_select_owner == mod_id) g_floor_select_owner.clear();
+        if (g_fountain_owner == mod_id) {
+            g_fountain_owner.clear();
+            g_fountain_thirst = true;
+        }
+        if (g_bone_door_owner == mod_id) g_bone_door_owner.clear();
+        if (g_battle_bgm_rule_owner == mod_id) g_battle_bgm_rule_owner.clear();
+        ChronicleConstantWrite(mod_id, "trap_money_multiplier", std::nullopt);
+        if (g_circle_funds_owner == mod_id) {
+            g_circle_funds_owner.clear();
+            g_circle_funds_down = 0.2f;
+        }
+        if (g_clown_owner == mod_id) {
+            g_clown_owner.clear();
+            g_clown_big.clear();
+            g_clown_small.clear();
+        }
+        std::erase_if(g_floor_edit_requests, [mod_id](const auto &request) { return request.owner == mod_id; });
+        if (g_message_box.owner == mod_id) g_message_box = {};
         if (g_quick_passage_owner == mod_id) {
             g_quick_passage_owner.clear();
             dc::game::DoorwayReset();
@@ -17411,6 +18921,9 @@ void ResetChronicleItemsForTests() {
     }
     g_original_shop_lists.clear();
     g_shop_list_owners.clear();
+    g_shop_list_layers.clear();
+    g_shop_price_layers.clear();
+    g_weapon_definition_layers.clear();
     g_shop_additions.clear();
     for (const auto &[price_idx, entry] : g_original_shop_prices) {
         if (price_idx >= 0 && price_idx < static_cast<int>(std::size(PriceList))) PriceList[price_idx] = entry;
@@ -17439,13 +18952,166 @@ void ResetChronicleWeaponsForTests() {
 void ChronicleModVillagerTalked(int index) {
     const auto npc = std::ranges::find_if(g_mod_npcs, [index](const auto &entry) { return entry.second.index == index; });
     if (npc == g_mod_npcs.end()) return;
-    SharedRuntime().QueueEvent("game.npc.talk", {{"id", npc->second.id}, {"name", npc->second.name},
-                                                 {"town_id", npc->second.town_id}, {"source_mod", npc->second.owner},
-                                                 {"frame", SharedRuntime().Frame()}});
+    // native: the town's own resident (not their stand-in) was talked to; characters.villager_chat gives their own chat.
+    const int resident_slot = npc->second.native ? ChronicleModVillagerNativeSlot(index) : -1;
+    const bool resident = resident_slot >= 0;
+    Json event = {{"id", npc->second.id}, {"name", npc->second.name}, {"town_id", npc->second.town_id},
+                  {"area", npc->second.town_id}, {"source_mod", npc->second.owner}, {"native", resident},
+                  {"talker", TownTalkerJson()}, {"frame", SharedRuntime().Frame()}};
+    if (resident && resident_slot < 10) {
+        const int info_id = EdVillager[resident_slot].villager_id;
+        event["npc"] = TownNpcKey(npc->second.town_id, EdVillagerInfo[resident_slot].name, info_id);
+    }
+    SharedRuntime().QueueEvent("game.npc.talk", event);
 }
+
+// game.npc.talk for a town resident nobody hooked: published at once (before the talk script runs), so a
+// characters.talk_override from a handler is the talk's own. Then what the mod set for them is made ready for the window.
+void ChronicleVillagerTalkStarted(int map_no, int slot, int info_id, const char *name) {
+    g_pending_talk_override_set = false;
+    g_talk_context = {};
+    if (name == nullptr || slot < 0 || slot >= 10) return;
+    if (ChronicleModVillagerInSlot(slot) >= 0) return; // a mod's own villager has its own event
+    g_talk_context = {true, ChronicleModVillagerHookInSlot(slot) < 0, map_no, TownNpcKey(map_no, name, info_id), info_id, name};
+}
+
+void ChronicleVillagerTalkShown() {
+    TalkContext context = std::move(g_talk_context);
+    g_talk_context = {};
+    if (!context.valid) return;
+    if (context.publish) {
+        g_talk_now = {true, context.area, context.npc, context.name};
+        SharedRuntime().Publish("game.npc.talk", {{"area", context.area}, {"npc", context.npc}, {"name", context.name},
+                                                  {"npc_id", context.info_id}, {"talker", TownTalkerJson()}, {"native", true},
+                                                  {"frame", SharedRuntime().Frame()}});
+        g_talk_now.active = false;
+    }
+    for (const std::string &key : {std::to_string(context.npc), context.name}) {
+        const auto found = g_talk_overrides.find({context.area, key});
+        if (found == g_talk_overrides.end()) continue;
+        g_pending_talk_override = found->second.text;
+        g_pending_talk_override_set = true;
+        if (found->second.once) g_talk_overrides.erase(found);
+        break;
+    }
+}
+
+bool ChronicleTakeTalkOverride(std::string &text) {
+    if (!g_pending_talk_override_set) return false;
+    g_pending_talk_override_set = false;
+    text = std::move(g_pending_talk_override);
+    return true;
+}
+
+bool ChronicleTownMenuSelect(int character) {
+    if (!g_town_menu_rule.allow || !InTownScene() || character < CHARA_TOAN || character > CHARA_OSMOND) return false;
+    if (std::ranges::find(g_town_menu_rule.block_areas, MapNo) != g_town_menu_rule.block_areas.end()) return false;
+    if (!TownCharacterAvailable(character)) return false;
+    const int previous = g_town_character;
+    g_town_character = character;
+    g_town_character_reload = character != g_town_loaded_character;
+    if (g_town_character_reload && pEditGround != nullptr) EditSave(); // as Enhanced's menu call-site swap: the town's state and clock are kept
+    SharedRuntime().Publish("game.party.town_menu_select", {{"character", kCharacterIds[character]}, {"previous", kCharacterIds[previous]},
+                                                            {"area", MapNo}, {"frame", SharedRuntime().Frame()}});
+    return true;
+}
+
+bool ChronicleTownAllyAllows(int rule) {
+    if (!g_town_ally_rules.set || !AllyWalking()) return true;
+    return rule == kTownAllyEventPoints ? g_town_ally_rules.event_points : rule == kTownAllyStairs ? g_town_ally_rules.stairs
+           : rule == kTownAllyFadeEvents ? g_town_ally_rules.fade_events : true;
+}
+
+bool ChronicleTownAllyDoorsLimited() {
+    return g_town_ally_rules.set && AllyWalking() && g_town_ally_rules.house_doors != DoorRule::Open;
+}
+
+bool ChronicleTownAllyDoorOpen(bool house_complete, bool parts_complete) {
+    switch (g_town_ally_rules.house_doors) {
+        case DoorRule::Open: return true;
+        case DoorRule::Complete: return house_complete;
+        case DoorRule::CompleteOrParts: return house_complete || parts_complete;
+        case DoorRule::Blocked: return false;
+    }
+    return true;
+}
+
+// The town first-person camera's height while Xiao walks: one storage, the constant xiao_fp_height (game.constants_set, or
+// party.town_ally_rules_set xiao_fp_height, which writes the same entry).
+float ChronicleTownEyeHeight(float retail) {
+    return mode == GAME_MODE_EDIT && g_town_loaded_character == CHARA_XIAO ? ChronicleXiaoFpHeight(retail) : retail;
+}
+
+bool ChronicleFishingStarts() {
+    if (g_town_ally_rules.set && AllyWalking() && !g_town_ally_rules.fishing) {
+        SharedRuntime().Publish("game.fishing.refused", {{"area", MapNo}, {"character", kCharacterIds[g_town_loaded_character]}});
+        return false;
+    }
+    int weapon_id = -1;
+    if (const CDngStatusData *status = CurrentStatus(); status != nullptr) {
+        const int slot = status->equipped_weapon_slot[CHARA_TOAN];
+        if (slot >= 0 && slot < 11) weapon_id = status->chara_weapons[CHARA_TOAN][slot].item_no;
+    }
+    const char *character = g_town_loaded_character >= 0 && g_town_loaded_character < static_cast<int>(kCharacterIds.size())
+                                ? kCharacterIds[g_town_loaded_character]
+                                : "toan";
+    SharedRuntime().Publish("game.fishing.started", {{"area", MapNo}, {"character", character}, {"weapon_id", weapon_id}});
+    return true;
+}
+
+int ChronicleFishPoints(int fish_kind, int points) {
+    if (g_fish_weights.multiplier == 1.0 || g_fish_weights.except.contains(fish_kind)) return points;
+    return static_cast<int>(std::lround(points * g_fish_weights.multiplier));
+}
+
+void ChronicleFishCaught(int fish_kind, float size) {
+    SharedRuntime().Publish("game.fish.caught", {{"fish_id", fish_kind}, {"size", size}, {"area", MapNo}});
+}
+
+bool ChronicleFishVisible(int map_no, int spot) {
+    (void)spot;
+    return std::ranges::any_of(g_fish_visible_areas, [map_no](const auto &entry) { return entry.second.contains(map_no); });
+}
+
+bool ChronicleTownEventBlocked(int program, const char *interior) {
+    if (!g_town_ally_rules.set || !AllyWalking() || g_town_ally_rules.event_blocks.empty()) return false;
+    const std::string_view inside = interior == nullptr ? std::string_view() : std::string_view(interior);
+    for (const TownAllyRules::EventBlock &block : g_town_ally_rules.event_blocks) {
+        if (block.map != MapNo) continue;
+        if (!block.interior.empty() && block.interior != inside) continue;
+        if (block.outside_only && !inside.empty()) continue;
+        if (block.program >= 0 && block.program != program) continue;
+        if (block.flag >= 0 && (SaveData == nullptr || (SaveData->GetGameFlag(block.flag) != 0) != block.flag_value)) continue;
+        return true;
+    }
+    return false;
+}
+
+bool ChronicleTownAllySkipsEventInit(int map_no) {
+    return g_town_ally_rules.set && AllyWalking() && std::ranges::find(g_town_ally_rules.skip_event_init_maps, map_no) != g_town_ally_rules.skip_event_init_maps.end();
+}
+
+float ChronicleClockLightTime(float now_time) {
+    for (const auto &[owner, entry] : g_clock_areas) {
+        if (entry.fixed_lighting && entry.areas.contains(MapNo)) return entry.light_time;
+    }
+    return now_time;
+}
+
+bool ChronicleClockFullBgm(int map_no) {
+    return std::ranges::any_of(g_clock_areas, [map_no](const auto &entry) { return entry.second.full_bgm && entry.second.areas.contains(map_no); });
+}
+
+
+bool ChronicleClockRunsInArea(int map_no) {
+    return std::ranges::any_of(g_clock_areas, [map_no](const auto &entry) { return entry.second.areas.contains(map_no); });
+}
+
+void SetChronicleTownWalkerForTests(int character) { g_town_loaded_character = character; }
 
 void ResetChronicleCharactersForTests() {
     UnloadModNpcs({});
+    UnloadTownOps({});
     ResetChronicleModVillagersForTests();
     RestoreChronicleModelReplacements();
     g_mod_animations.clear();

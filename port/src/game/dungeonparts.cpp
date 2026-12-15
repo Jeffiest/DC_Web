@@ -1,3 +1,4 @@
+#include "moonmod/game_hooks.hpp"
 #include "dungeonparts.hpp"
 
 #include <libvu0.h>
@@ -1668,6 +1669,7 @@ void GetPieroItem(int map_no, int ura_dungeon, int *item0, int *item1) {
     const int second = PickPieroItem(set, 1, rate);
     *item0 = first;
     *item1 = second;
+    moonmod::ChronicleClownRewards(item0, item1); // MoonFactory: dungeons.clown_rewards_set
 }
 
 namespace {

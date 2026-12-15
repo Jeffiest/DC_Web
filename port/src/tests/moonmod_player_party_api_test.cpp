@@ -8,6 +8,7 @@
 #include "character.hpp"
 #include "btactstatus.hpp"
 #include "main.hpp"
+#include "mainselect.hpp"
 #include "savedata.hpp"
 #include "userstatus.hpp"
 
@@ -174,6 +175,16 @@ TEST(MoonModPlayerPartyApi, ReadsHealsAndDamagesActiveMemberAndListsJoinedRoster
     EXPECT_EQ(town_world.value.value("context", ""), "georama");
     EXPECT_EQ(town_world.value.value("area_id", -1), 3);
     EXPECT_EQ(town_world.value.value("map_id", -1), 3);
+    EXPECT_TRUE(town_world.value.at("game_cleared").is_boolean());
+    EXPECT_FALSE(town_world.value.at("game_cleared").get<bool>());
+    {
+        const s32 previous_clear = GameClearFlag;
+        GameClearFlag = 1;
+        const moonmod::ApiCallResult cleared_world = config.api_handler("test.moonmod.chronicle-player", *world_get, moonmod::Json::array());
+        GameClearFlag = previous_clear;
+        ASSERT_EQ(cleared_world.status, moonmod::ApiCallStatus::Ok) << cleared_world.message;
+        EXPECT_TRUE(cleared_world.value.at("game_cleared").get<bool>());
+    }
     EXPECT_TRUE(town_world.value.at("dungeon_id").is_null());
     EXPECT_TRUE(town_world.value.at("floor_id").is_null());
 

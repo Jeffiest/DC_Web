@@ -1,4 +1,5 @@
 #include "common.h"
+#include "moonmod/game_hooks.hpp"
 
 #include <libvu0.h>
 
@@ -1627,6 +1628,10 @@ void CommandTIME_TABLE(void **arguments) {
  * Stops time progression for the current editor map.
  */
 void CommandTIME_STOP(void ** /*arguments*/) {
+    // MoonFactory: world.clock_areas_set -- the area keeps its clock running.
+    if (moonmod::ChronicleClockRunsInArea(MapNo)) {
+        return;
+    }
     edit_info->time_stop = true;
 }
 

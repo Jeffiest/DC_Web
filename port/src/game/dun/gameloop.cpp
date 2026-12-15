@@ -3002,7 +3002,7 @@ void DunMainDraw() {
     SystemMesStep();
     SystemMesDraw();
 
-    if (DngMessMan.hide_timer <= 0 && DngMessMan.enabled != 0) {
+    if (DngMessMan.hide_timer <= 0 && DngMessMan.enabled != 0 && !moonmod::ChronicleMessageBoxUp()) { // MoonFactory: ui.message_box takes the window
         if (DngMessMan.steev_window == 0) {
             int mes_no = DngMessMan.message;
 
@@ -3052,6 +3052,7 @@ void DunMainDraw() {
         }
     }
 
+    DrawModMessageBox(BtEventMode != 0 || MoonModChoiceUp() || MoonModMenuUp() || MoonModMapUp() || MoonModSkyUp()); // MoonFactory: ui.message_box
     // MoonMod: a mod's notice (ui.notify) in the same window, when the game's own message is not using it.
     DrawModNotice(DngMessMan.hide_timer > 0 || DngMessMan.enabled == 0 || DngMessMan.message != -1 || BtEventMode != 0 ||
                   MoonModChoiceUp() || MoonModMenuUp() || MoonModMapUp() || MoonModSkyUp());
@@ -3829,7 +3830,7 @@ void SwordDmgCheck1(float amount, int kind) {
     s8           chara = status->cur_chara;
     WEAPON_HAVE *weapon = &status->chara_weapons[chara][status->equipped_weapon_slot[chara]];
     float        was = weapon->durability_f;
-    auto         warn = static_cast<float>(weapon->durability * 0.2);
+    auto         warn = static_cast<float>(weapon->durability * moonmod::ChronicleLambTransformThreshold(0.2)); // MoonFactory: game.constants_set lamb_wolf_threshold, PW-13
 
     int broke = BattleSubWeaponDmg(amount, kind);
 
@@ -5285,6 +5286,7 @@ void BattleActionPlay_Ruby(CCharacter *chara, int aimed) {
 
         if (BtActStatus.charge_time >= 58.0f && BtActStatus.charge_time < 58.5f) {
             setUnitAmbientAnime(15.0f, 1.0f, 0.0f, 122.0f, 208.0f);
+            moonmod::ChroniclePlayerChargeFlash(1); // MoonFactory: game.player.charge
         }
 
         if (BtActStatus.action_step != 0) {
@@ -5308,6 +5310,7 @@ void BattleActionPlay_Ruby(CCharacter *chara, int aimed) {
                 if (now >= 216.0f && now < 216.4f) {
                     BattleActionShotRuby(chara, aimed, 2.2f, 0);
                     BattleActionShotRuby(chara, aimed, 2.2f, 1);
+                    moonmod::ChroniclePlayerChargeRelease(2); // MoonFactory: game.player.charge released
                     BtActStatus.frames_since_attack = 0;
                     SwordDmgCheck1(1.8f, 0);
                     SndSePlay(SE_CHARA_ACTION, -1, 0);
@@ -5317,6 +5320,7 @@ void BattleActionPlay_Ruby(CCharacter *chara, int aimed) {
                 if (now >= 216.0f && now < 216.3f) {
                     BattleActionShotRuby(chara, aimed, 2.2f, 0);
                     BattleActionShotRuby(chara, aimed, 2.2f, 1);
+                    moonmod::ChroniclePlayerChargeRelease(2); // MoonFactory: game.player.charge released
                     BtActStatus.frames_since_attack = 0;
                     SwordDmgCheck1(1.8f, 0);
                     SndSePlay(SE_CHARA_ACTION, -1, 0);
@@ -5331,6 +5335,7 @@ void BattleActionPlay_Ruby(CCharacter *chara, int aimed) {
 
             if (now >= 216.5f && now < 216.9f) {
                 BattleActionShotRuby(chara, aimed, 1.5f, 0);
+                moonmod::ChroniclePlayerChargeRelease(1); // MoonFactory: game.player.charge released
                 BtActStatus.frames_since_attack = 0;
                 SwordDmgCheck1(1.2f, 0);
                 SndSePlay(SE_CHARA_ACTION, -1, 0);
@@ -6039,7 +6044,7 @@ int Run_TrapCircle(MAP_TRAP_CIRCLE *trap) {
             se = 0xE1;
             break;
         case TRAP_CIRCLE_MONEY_UP: {
-            had_copy *= 1.2f;
+            had_copy *= moonmod::ChronicleFundsCircleBonus(1.2f); // MoonFactory: game.constants_set trap_money_multiplier / funds_circle_multiplier, dungeons.funds_circle_multiplier_set up
             int added = had_copy + 10;
 
             if (had + added >= 0xFFFF) {
@@ -6068,7 +6073,7 @@ int Run_TrapCircle(MAP_TRAP_CIRCLE *trap) {
             se = 0xE2;
             break;
         case TRAP_CIRCLE_MONEY_DOWN: {
-            had_copy = static_cast<int>(had_copy - 0.2f * had_copy);
+            had_copy = static_cast<int>(had_copy - moonmod::ChronicleCircleFundsDown() * had_copy); // MoonFactory: dungeons.funds_circle_multiplier_set (the game: 0.2)
 
             had_copy = std::max(had_copy, 0);
 
