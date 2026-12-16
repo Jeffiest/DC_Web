@@ -256,6 +256,9 @@ void SaveCache(const std::filesystem::path &path, const std::vector<uint8_t> &in
     if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data()) != VK_SUCCESS) {
         return;
     }
+    // The size can come back smaller than the query's (lavapipe from Mesa 26.2 asks for 32 bytes and returns 20), and
+    // only that many are the cache: the rest of the buffer is not, so it is neither compared nor written.
+    data.resize(size);
     // A cache the loader refused (one shorter than the spec's header, as lavapipe from Mesa 26.2 returns) leaves
     // `initial` empty, so what is on disk is compared too: identical bytes are not rewritten.
     bool unchanged = initial.size() == size && std::equal(initial.begin(), initial.end(), data.begin());
