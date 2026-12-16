@@ -1,0 +1,14 @@
+configure=0 build=0
+Cacheable calls:   2096 / 3168 (66.16%)
+  Hits:            1666 / 2096 (79.48%)
+    Direct:        1666 / 1666 (100.0%)
+    Preprocessed:     0 / 1666 ( 0.00%)
+  Misses:           430 / 2096 (20.52%)
+Uncacheable calls: 1072 / 3168 (33.84%)
+Local storage:
+  Cache size (GB):  0.0 /  1.0 ( 2.92%)
+  Hits:            1666 / 2096 (79.48%)
+  Misses:           430 / 2096 (20.52%)
+-rw-r--r-- 1 runner runner  1199823 Dec 16 11:13 port/build/web/darkcloud.data
+-rw-r--r-- 1 runner runner   300983 Dec 16 11:39 port/build/web/darkcloud.js
+-rwxr-xr-x 1 runner runner 17132661 Dec 16 11:39 port/build/web/darkcloud.wasm
