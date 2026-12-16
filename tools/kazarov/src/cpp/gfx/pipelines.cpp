@@ -256,7 +256,18 @@ void SaveCache(const std::filesystem::path &path, const std::vector<uint8_t> &in
     if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data()) != VK_SUCCESS) {
         return;
     }
-    const bool unchanged = initial.size() == size && std::equal(initial.begin(), initial.end(), data.begin());
+    // A cache the loader refused (one shorter than the spec's header, as lavapipe from Mesa 26.2 returns) leaves
+    // `initial` empty, so what is on disk is compared too: identical bytes are not rewritten.
+    bool unchanged = initial.size() == size && std::equal(initial.begin(), initial.end(), data.begin());
+    if (!unchanged) {
+        std::ifstream      existing(path, std::ios::binary | std::ios::ate);
+        const std::streamoff on_disk = existing ? static_cast<std::streamoff>(existing.tellg()) : -1;
+        if (on_disk == static_cast<std::streamoff>(size)) {
+            std::vector<uint8_t> file(size);
+            existing.seekg(0, std::ios::beg);
+            unchanged = existing.read(reinterpret_cast<char *>(file.data()), on_disk) && file == data;
+        }
+    }
     const auto serialized = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!unchanged) {
         std::error_code error;
